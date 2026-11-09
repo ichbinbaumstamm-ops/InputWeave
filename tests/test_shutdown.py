@@ -9,12 +9,19 @@ class FakeRoot:
     def __init__(self):
         self.quit_calls = 0
         self.destroy_calls = 0
+        self.after_calls = []
 
     def quit(self):
         self.quit_calls += 1
 
     def destroy(self):
         self.destroy_calls += 1
+
+    def after(self, delay, callback):
+        self.after_calls.append((delay, callback))
+
+    def winfo_exists(self):
+        return True
 
 
 class FakeWorker:
@@ -77,6 +84,58 @@ class ShutdownTests(unittest.TestCase):
         self.assertTrue(app.commands.empty())
         self.assertEqual(app.root.quit_calls, 0)
         self.assertEqual(app.root.destroy_calls, 0)
+
+
+class BridgeRestartTests(unittest.TestCase):
+    def make_app(self):
+        app = object.__new__(InputWeaveApp)
+        app.commands = queue.Queue()
+        app.events = queue.Queue()
+        app.running = True
+        app.running_output_mode = "xbox"
+        app.stop_pending = False
+        app.restart_after_stop = False
+        app.devices = [{"name": "PS4 Controller"}]
+        app._closing = False
+        app.root = FakeRoot()
+        app.status = object()
+        app.refresh_calls = 0
+        app.refresh_output_controls = lambda: setattr(
+            app, "refresh_calls", app.refresh_calls + 1
+        )
+        app.set_textvar = lambda *_args, **_kwargs: None
+        app.current_settings = lambda: {"output_mode": "virtual_ds4"}
+        app.toggle = lambda: None
+        return app
+
+    def test_mode_switch_waits_for_stop_confirmation_before_starting_again(self):
+        app = self.make_app()
+
+        app.request_bridge_stop(restart=True)
+
+        self.assertEqual(app.commands.get_nowait(), ("stop", None))
+        self.assertFalse(app.running)
+        self.assertTrue(app.stop_pending)
+        self.assertTrue(app.restart_after_stop)
+        self.assertNotIn(250, [delay for delay, _callback in app.root.after_calls])
+
+        app.events.put(("status", "Gestoppt."))
+        app.process_events()
+
+        self.assertFalse(app.stop_pending)
+        self.assertFalse(app.restart_after_stop)
+        self.assertIn(250, [delay for delay, _callback in app.root.after_calls])
+
+    def test_failed_start_cancels_a_pending_restart(self):
+        app = self.make_app()
+        app.stop_pending = True
+        app.restart_after_stop = True
+
+        app.events.put(("error", "Virtual controller failed"))
+        app.process_events()
+
+        self.assertFalse(app.stop_pending)
+        self.assertFalse(app.restart_after_stop)
 
 
 if __name__ == "__main__":

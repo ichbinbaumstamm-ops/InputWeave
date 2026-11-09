@@ -17,7 +17,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .controls import DEFAULT_BUTTON_MAPPING, normalized_mapping, normalized_settings
+from .controls import (
+    DEFAULT_BUTTON_MAPPING,
+    DEFAULT_TRIGGER_MAPPING,
+    normalized_mapping,
+    normalized_settings,
+    normalized_trigger_mapping,
+)
 from .localization import LANGUAGES
 from .macros import normalized_macros
 
@@ -31,6 +37,7 @@ def default_profile_store() -> dict[str, Any]:
         "profiles": {
             profile_name: {
                 "buttons": DEFAULT_BUTTON_MAPPING.copy(),
+                "triggers": DEFAULT_TRIGGER_MAPPING.copy(),
                 "device_mappings": {},
                 "device_axis_mappings": {},
                 "macros": [],
@@ -86,6 +93,7 @@ def normalize_profile_store(value: object) -> dict[str, Any] | None:
 
             profiles[name] = {
                 "buttons": normalized_mapping(raw_profile.get("buttons", {})),
+                "triggers": normalized_trigger_mapping(raw_profile.get("triggers", {})),
                 "device_mappings": device_mappings,
                 "device_axis_mappings": device_axis_mappings,
                 "macros": normalized_macros(raw_profile.get("macros", [])),
@@ -243,10 +251,13 @@ def updated_mapping_profile(
     *,
     device_key: str | None = None,
     axis_mapping: Mapping[str, int | None] | None = None,
+    trigger_mapping: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return a new profile with a validated mapping, leaving ``profile`` intact."""
     updated_profile = deepcopy(dict(profile))
     validated_mapping = normalized_mapping(dict(mapping), dict(defaults))
+    if trigger_mapping is not None:
+        updated_profile["triggers"] = normalized_trigger_mapping(dict(trigger_mapping))
     if device_key is None:
         updated_profile["buttons"] = validated_mapping
         return updated_profile

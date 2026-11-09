@@ -80,8 +80,26 @@ DEFAULT_BUTTON_MAPPING = {
     "touchpad": "unmapped",
 }
 
+# Triggers carry a pressure value, unlike the digital controls above.  Keep
+# their routing separate so a profile can swap L2/R2 (or disable one) without
+# turning an analog pull into a regular face-button press.
+TRIGGER_TARGETS = ("unmapped", "left_trigger", "right_trigger")
+
+DEFAULT_TRIGGER_MAPPING = {
+    "left_trigger": "left_trigger",
+    "right_trigger": "right_trigger",
+}
+
+# The DS4 report has both pressure bytes and digital L2/R2 bits.  Keep the
+# analog value intact and set the matching bit once a deliberate pull begins;
+# this helps games that use digital trigger flags during input detection.
+DS4_DIGITAL_TRIGGER_THRESHOLD = 0.05
+
 DEFAULT_PROFILE_SETTINGS = {
     "output_mode": "xbox",
+    # Arc Raiders defaults to the guarded report path below. Other profiles
+    # retain their existing virtual-controller behavior unless enabled here.
+    "ds4_compatibility_mode": False,
     "drift_compensation": True,
     "left_deadzone": 0.10,
     "right_deadzone": 0.10,
@@ -164,9 +182,39 @@ def default_output_mode(profile_name: str | None) -> str:
     return "xbox"
 
 
+def is_arc_raiders_profile(profile_name: str | None) -> bool:
+    """Identify the built-in ARC Raiders profile without affecting other games."""
+    return bool(profile_name and profile_name.strip().casefold() == "arc raiders")
+
+
+def clamp_signed_unit(value) -> float:
+    """Return a finite joystick value in the range [-1.0, 1.0]."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return min(1.0, max(-1.0, number))
+
+
+def clamp_unit(value) -> float:
+    """Return a finite trigger value in the range [0.0, 1.0]."""
+    return min(1.0, max(0.0, clamp_signed_unit(value)))
+
+
 def target_label(target_id: str, output_mode: str, language: str = "de") -> str:
     """Localized target label; the PS face-button glyphs are retained in every language."""
     return localized_target_label(target_id, output_mode, language)
+
+
+def trigger_target_label(target_id: str, output_mode: str, language: str = "de") -> str:
+    """Return a readable, controller-specific label for an analog trigger."""
+    if target_id == "unmapped":
+        return localized_target_label("unmapped", output_mode, language)
+    if output_mode == "virtual_ds4":
+        return "PS L2" if target_id == "left_trigger" else "PS R2"
+    return "Xbox LT" if target_id == "left_trigger" else "Xbox RT"
 
 
 def available_target_ids(output_mode: str) -> tuple[str, ...]:
@@ -228,15 +276,63 @@ def normalized_mapping(value, defaults: dict[str, str] | None = None) -> dict[st
     return mapping
 
 
+def normalized_trigger_mapping(value) -> dict[str, str]:
+    """Validate per-profile analog trigger routing and retain safe defaults."""
+    mapping = DEFAULT_TRIGGER_MAPPING.copy()
+    if not isinstance(value, dict):
+        return mapping
+    for source_id in mapping:
+        target_id = value.get(source_id)
+        if isinstance(target_id, str) and target_id in TRIGGER_TARGETS:
+            mapping[source_id] = target_id
+    return mapping
+
+
+def route_triggers(
+    left_value: float, right_value: float, mapping
+) -> tuple[float, float]:
+    """Route two normalized physical trigger values to virtual L2/R2.
+
+    If both physical triggers intentionally target one output, the stronger
+    pull wins.  This avoids a later source accidentally reducing an already
+    held virtual trigger.
+    """
+    routed = {"left_trigger": 0.0, "right_trigger": 0.0}
+    sources = {
+        "left_trigger": left_value,
+        "right_trigger": right_value,
+    }
+    for source_id, target_id in normalized_trigger_mapping(mapping).items():
+        if target_id in routed:
+            routed[target_id] = max(routed[target_id], clamp_unit(sources[source_id]))
+    return routed["left_trigger"], routed["right_trigger"]
+
+
+def ds4_trigger_button_states(
+    left_value: float, right_value: float
+) -> tuple[bool, bool]:
+    """Return DS4 L2/R2 digital flags for normalized analog trigger values."""
+    return (
+        clamp_unit(left_value) >= DS4_DIGITAL_TRIGGER_THRESHOLD,
+        clamp_unit(right_value) >= DS4_DIGITAL_TRIGGER_THRESHOLD,
+    )
+
+
 def normalized_settings(value, profile_name: str | None = None) -> dict:
     settings = DEFAULT_PROFILE_SETTINGS.copy()
     settings["output_mode"] = default_output_mode(profile_name)
+    settings["ds4_compatibility_mode"] = is_arc_raiders_profile(profile_name)
     if not isinstance(value, dict):
         return settings
     output_mode = value.get("output_mode")
     if isinstance(output_mode, str) and output_mode in OUTPUT_MODES:
         settings["output_mode"] = output_mode
-    for key in ("drift_compensation", "invert_left_y", "invert_right_y"):
+    for key in (
+        "ds4_compatibility_mode",
+        "drift_compensation",
+        "invert_left_y",
+        "invert_right_y",
+    ):
         if isinstance(value.get(key), bool):
             settings[key] = value[key]
     for key, low, high in (
@@ -260,6 +356,9 @@ def normalized_settings(value, profile_name: str | None = None) -> dict:
 
 
 def apply_radial_deadzone(x: float, y: float, deadzone: float) -> tuple[float, float]:
+    x = clamp_signed_unit(x)
+    y = clamp_signed_unit(y)
+    deadzone = clamp_unit(deadzone)
     magnitude = math.hypot(x, y)
     if magnitude <= deadzone or magnitude == 0:
         return 0.0, 0.0
@@ -269,7 +368,8 @@ def apply_radial_deadzone(x: float, y: float, deadzone: float) -> tuple[float, f
 
 
 def apply_trigger_deadzone(value: float, deadzone: float) -> float:
-    value = min(1.0, max(0.0, value))
+    value = clamp_unit(value)
+    deadzone = clamp_unit(deadzone)
     if value <= deadzone:
         return 0.0
     return min(1.0, (value - deadzone) / max(1e-6, 1.0 - deadzone))

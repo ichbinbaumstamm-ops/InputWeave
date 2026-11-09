@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import queue
@@ -16,9 +17,14 @@ from .controls import (
     TARGET_BUTTONS,
     apply_radial_deadzone,
     apply_trigger_deadzone,
+    clamp_signed_unit,
+    clamp_unit,
     default_output_mode,
+    ds4_trigger_button_states,
     normalized_mapping,
     normalized_settings,
+    normalized_trigger_mapping,
+    route_triggers,
     target_label,
 )
 from .input_devices import (
@@ -29,6 +35,7 @@ from .input_devices import (
 )
 from .localization import control_label
 from .macros import MacroPlayer, normalized_macros
+from .virtual_gamepad import VirtualReportGate, managed_gamepad_types
 
 LOGGER = logging.getLogger("InputWeave")
 
@@ -60,12 +67,17 @@ class BridgeWorker(threading.Thread):
 
         try:
             import vgamepad as vg
+            from vgamepad.win import vigem_client
         except Exception as exc:
             LOGGER.exception("Could not import vgamepad")
             self.post(
                 "error", f"vgamepad fehlt oder ViGEmBus ist nicht verfügbar: {exc}"
             )
             return
+
+        ManagedVDS4Gamepad, ManagedVX360Gamepad = managed_gamepad_types(
+            vg, vigem_client
+        )
 
         pygame.init()
         pygame.joystick.init()
@@ -82,7 +94,9 @@ class BridgeWorker(threading.Thread):
         active_profile = "Forza Horizon 6"
         output_mode = default_output_mode(active_profile)
         output_button_targets = {}
+        ds4_trigger_buttons = {}
         button_mapping = DEFAULT_BUTTON_MAPPING.copy()
+        trigger_mapping = normalized_trigger_mapping({})
         profile_settings = normalized_settings({}, active_profile)
         macro_definitions = []
         macro_player = MacroPlayer()
@@ -98,6 +112,37 @@ class BridgeWorker(threading.Thread):
                     LOGGER.exception("Could not close controller monitor")
             button_monitor.update(reader=None, last=None)
             self.post("button_states", {})
+
+        def close_active_reader(reader, reason: str) -> None:
+            """Release SDL input without letting a device error skip cleanup."""
+            if reader is None:
+                return
+            try:
+                reader.close()
+            except Exception:
+                LOGGER.exception("Could not release active controller (%s)", reason)
+
+        def release_virtual_pad(pad) -> None:
+            """Detach a ViGEm target before any later start request is handled."""
+            if pad is None:
+                return
+            try:
+                pad.reset()
+                pad.update()
+            except Exception:
+                LOGGER.debug(
+                    "Could not reset virtual controller before release", exc_info=True
+                )
+            finally:
+                try:
+                    pad.close()
+                except Exception:
+                    LOGGER.exception("Could not remove virtual controller target")
+                # The explicit close above removes and frees the target. Drop
+                # the final reference while the bridge remains idle as a
+                # second guard against a stale Python object.
+                del pad
+                gc.collect()
 
         def publish_button_states(pressed: dict[str, bool]) -> None:
             current = tuple(
@@ -148,6 +193,7 @@ class BridgeWorker(threading.Thread):
         last_analog_log = 0.0
         last_scan = 0.0
         last_devices = None
+        ds4_report_gate = VirtualReportGate()
 
         try:
             while not self.shutdown.is_set():
@@ -190,6 +236,9 @@ class BridgeWorker(threading.Thread):
                         self.post("macro", {"state": "cancelled"})
                     active_profile = payload["profile_name"]
                     button_mapping = normalized_mapping(payload["mapping"])
+                    trigger_mapping = normalized_trigger_mapping(
+                        payload.get("trigger_mapping", {})
+                    )
                     profile_settings = normalized_settings(
                         payload.get("settings"), active_profile
                     )
@@ -197,9 +246,10 @@ class BridgeWorker(threading.Thread):
                     if active:
                         active.set_axis_mapping(payload.get("axis_mapping"))
                     LOGGER.info(
-                        "Active profile changed to %s; mapping=%s; settings=%s; enabled_macros=%d",
+                        "Active profile changed to %s; mapping=%s; trigger_mapping=%s; settings=%s; enabled_macros=%d",
                         active_profile,
                         button_mapping,
+                        trigger_mapping,
                         profile_settings,
                         sum(1 for macro in macro_definitions if macro["enabled"]),
                     )
@@ -266,7 +316,14 @@ class BridgeWorker(threading.Thread):
                             reader = ControllerReader(pygame, controller_api, device)
                             button_monitor.update(reader=reader, last=None)
                             pygame.event.pump()
-                            publish_button_states(reader.read_buttons())
+                            monitor_analog = reader.read_analog()
+                            publish_button_states(
+                                reader.read_buttons()
+                                | {
+                                    "left_trigger": monitor_analog["lt"] >= 0.08,
+                                    "right_trigger": monitor_analog["rt"] >= 0.08,
+                                }
+                            )
                         except Exception:
                             LOGGER.exception("Could not start live controller monitor")
                             close_button_monitor()
@@ -283,22 +340,17 @@ class BridgeWorker(threading.Thread):
                         "status", "Driftkalibrierung: Sticks eine Sekunde loslassen."
                     )
                     LOGGER.info("Started one-second stick center calibration")
-                elif command == "stop" and active:
+                elif command == "stop":
                     if button_capture["deadline"]:
                         finish_button_capture("cancelled")
                     if macro_player.active:
                         macro_player.cancel()
                         self.post("macro", {"state": "cancelled"})
-                    try:
-                        virtual_pad.reset()
-                        virtual_pad.update()
-                    except Exception:
-                        LOGGER.exception(
-                            "Failed to reset virtual controller during stop"
-                        )
-                    active.close()
-                    active = None
+                    released_pad = virtual_pad
                     virtual_pad = None
+                    release_virtual_pad(released_pad)
+                    close_active_reader(active, "stop request")
+                    active = None
                     close_button_monitor()
                     self.last_buttons.clear()
                     self.last_published_buttons = None
@@ -321,12 +373,16 @@ class BridgeWorker(threading.Thread):
                     )
                     active_profile = payload["profile_name"]
                     button_mapping = normalized_mapping(payload["mapping"])
+                    trigger_mapping = normalized_trigger_mapping(
+                        payload.get("trigger_mapping", {})
+                    )
                     profile_settings = normalized_settings(
                         payload.get("settings"), active_profile
                     )
                     macro_definitions = normalized_macros(payload.get("macros", []))
                     macro_player.cancel()
                     output_mode = profile_settings["output_mode"]
+                    ds4_report_gate.reset()
                     stick_centers = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
                     calibration_samples = {"left": [], "right": []}
                     calibration_until = 0.0
@@ -360,30 +416,70 @@ class BridgeWorker(threading.Thread):
                             sdl_mapping,
                         )
                         LOGGER.info(
-                            "Starting profile %s; button mapping=%s; settings=%s; enabled_macros=%d",
+                            "Starting profile %s; button mapping=%s; trigger mapping=%s; settings=%s; enabled_macros=%d",
                             active_profile,
                             button_mapping,
+                            trigger_mapping,
                             profile_settings,
                             sum(1 for macro in macro_definitions if macro["enabled"]),
                         )
-                        if output_mode == "virtual_ds4":
-                            virtual_pad = vg.VDS4Gamepad()
-                            output_button_targets = {
-                                target_id: getattr(vg.DS4_BUTTONS, enum_name)
-                                for target_id, enum_name in DS4_BUTTON_TARGET_ENUMS.items()
-                            }
-                            LOGGER.info("Virtual DualShock 4 controller created")
-                        else:
-                            virtual_pad = vg.VX360Gamepad()
-                            output_button_targets = {
-                                target_id: getattr(vg.XUSB_BUTTON, enum_name)
-                                for target_id, (
-                                    _label,
-                                    enum_name,
-                                ) in TARGET_BUTTONS.items()
-                                if enum_name is not None
-                            }
-                            LOGGER.info("Virtual Xbox 360 controller created")
+                        creation_error = None
+                        try:
+                            if output_mode == "virtual_ds4":
+                                virtual_pad = ManagedVDS4Gamepad()
+                                output_button_targets = {
+                                    target_id: getattr(vg.DS4_BUTTONS, enum_name)
+                                    for target_id, enum_name in DS4_BUTTON_TARGET_ENUMS.items()
+                                }
+                                ds4_trigger_buttons = {
+                                    "left": vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_LEFT,
+                                    "right": vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_RIGHT,
+                                }
+                                if profile_settings["ds4_compatibility_mode"]:
+                                    LOGGER.info(
+                                        "Virtual DualShock 4 controller created; ARC compatibility report guard enabled"
+                                    )
+                                else:
+                                    LOGGER.info(
+                                        "Virtual DualShock 4 controller created"
+                                    )
+                            else:
+                                virtual_pad = ManagedVX360Gamepad()
+                                ds4_trigger_buttons = {}
+                                output_button_targets = {
+                                    target_id: getattr(vg.XUSB_BUTTON, enum_name)
+                                    for target_id, (
+                                        _label,
+                                        enum_name,
+                                    ) in TARGET_BUTTONS.items()
+                                    if enum_name is not None
+                                }
+                                LOGGER.info("Virtual Xbox 360 controller created")
+                        except Exception as exc:
+                            creation_error = str(exc)
+                            LOGGER.exception(
+                                "Failed to create virtual controller (mode=%s)",
+                                output_mode,
+                            )
+
+                        if creation_error is not None:
+                            # The vgamepad constructor can add a target before
+                            # reporting a ViGEmBus connection error.  Let its
+                            # temporary object finalize before the next request.
+                            virtual_pad = None
+                            gc.collect()
+                            close_active_reader(
+                                active, "virtual controller creation error"
+                            )
+                            active = None
+                            target_name = (
+                                "PS4" if output_mode == "virtual_ds4" else "Xbox 360"
+                            )
+                            self.post(
+                                "error",
+                                f"Virtueller {target_name}-Controller konnte nicht gestartet werden: {creation_error}",
+                            )
+                            continue
                         if profile_settings["drift_compensation"]:
                             calibration_until = time.monotonic() + 1.0
                             self.post(
@@ -404,10 +500,13 @@ class BridgeWorker(threading.Thread):
                         LOGGER.exception(
                             "Failed to create virtual controller (mode=%s)", output_mode
                         )
-                        if active:
-                            active.close()
-                        active = None
+                        released_pad = virtual_pad
                         virtual_pad = None
+                        release_virtual_pad(released_pad)
+                        close_active_reader(
+                            active, "virtual controller startup exception"
+                        )
+                        active = None
                         target_name = (
                             "PS4" if output_mode == "virtual_ds4" else "Xbox 360"
                         )
@@ -428,11 +527,11 @@ class BridgeWorker(threading.Thread):
                             self.post("macro", {"state": "cancelled"})
                         macro_player.cancel()
                         LOGGER.error("Selected controller disconnected")
-                        virtual_pad.reset()
-                        virtual_pad.update()
-                        active.close()
-                        active = None
+                        released_pad = virtual_pad
                         virtual_pad = None
+                        release_virtual_pad(released_pad)
+                        close_active_reader(active, "controller disconnect")
+                        active = None
                         self.post(
                             "status",
                             "Controller getrennt. Verbinden und erneut starten.",
@@ -441,9 +540,18 @@ class BridgeWorker(threading.Thread):
                         continue
 
                     analog = active.read_analog()
-                    raw_lx, raw_ly = analog["lx"], analog["ly"]
-                    raw_rx, raw_ry = analog["rx"], analog["ry"]
-                    raw_lt, raw_rt = analog["lt"], analog["rt"]
+                    raw_lx, raw_ly = (
+                        clamp_signed_unit(analog["lx"]),
+                        clamp_signed_unit(analog["ly"]),
+                    )
+                    raw_rx, raw_ry = (
+                        clamp_signed_unit(analog["rx"]),
+                        clamp_signed_unit(analog["ry"]),
+                    )
+                    raw_lt, raw_rt = (
+                        clamp_unit(analog["lt"]),
+                        clamp_unit(analog["rt"]),
+                    )
 
                     if calibration_until and now < calibration_until:
                         if math.hypot(raw_lx, raw_ly) < 0.25:
@@ -488,7 +596,16 @@ class BridgeWorker(threading.Thread):
 
                     source_buttons = button_controls(active.device)
                     pressed_sources = active.read_buttons()
-                    publish_button_states(pressed_sources)
+                    # L2/R2 are analog axes.  Publish a pressed state for the
+                    # mapping illustration without adding them to button or
+                    # macro capture, which only supports digital controls.
+                    publish_button_states(
+                        pressed_sources
+                        | {
+                            "left_trigger": raw_lt >= 0.08,
+                            "right_trigger": raw_rt >= 0.08,
+                        }
+                    )
                     if button_capture["reader"] is None and button_capture["deadline"]:
                         scan_button_capture(pressed_sources)
                     destination_pressed = {
@@ -618,10 +735,10 @@ class BridgeWorker(threading.Thread):
 
                     # SDL stick axes are -1..1 with positive Y downward; XInput's Y is upward.
                     if profile_settings["drift_compensation"]:
-                        raw_lx -= stick_centers["left"][0]
-                        raw_ly -= stick_centers["left"][1]
-                        raw_rx -= stick_centers["right"][0]
-                        raw_ry -= stick_centers["right"][1]
+                        raw_lx = clamp_signed_unit(raw_lx - stick_centers["left"][0])
+                        raw_ly = clamp_signed_unit(raw_ly - stick_centers["left"][1])
+                        raw_rx = clamp_signed_unit(raw_rx - stick_centers["right"][0])
+                        raw_ry = clamp_signed_unit(raw_ry - stick_centers["right"][1])
                     if profile_settings["invert_left_y"]:
                         raw_ly = -raw_ly
                     if profile_settings["invert_right_y"]:
@@ -634,12 +751,12 @@ class BridgeWorker(threading.Thread):
                     )
                     sensitivity = profile_settings["sensitivity"]
                     lx, ly = (
-                        max(-1.0, min(1.0, lx * sensitivity)),
-                        max(-1.0, min(1.0, ly * sensitivity)),
+                        clamp_signed_unit(lx * sensitivity),
+                        clamp_signed_unit(ly * sensitivity),
                     )
                     rx, ry = (
-                        max(-1.0, min(1.0, rx * sensitivity)),
-                        max(-1.0, min(1.0, ry * sensitivity)),
+                        clamp_signed_unit(rx * sensitivity),
+                        clamp_signed_unit(ry * sensitivity),
                     )
                     lt = apply_trigger_deadzone(
                         raw_lt, profile_settings["trigger_deadzone"]
@@ -647,6 +764,18 @@ class BridgeWorker(threading.Thread):
                     rt = apply_trigger_deadzone(
                         raw_rt, profile_settings["trigger_deadzone"]
                     )
+                    lt, rt = route_triggers(lt, rt, trigger_mapping)
+                    if ds4_trigger_buttons:
+                        left_pressed, right_pressed = ds4_trigger_button_states(lt, rt)
+                        for trigger_side, is_pressed in (
+                            ("left", left_pressed),
+                            ("right", right_pressed),
+                        ):
+                            button = ds4_trigger_buttons[trigger_side]
+                            if is_pressed:
+                                virtual_pad.press_button(button=button)
+                            else:
+                                virtual_pad.release_button(button=button)
 
                     telemetry_time = time.monotonic()
                     if telemetry_time - last_telemetry >= 0.1:
@@ -691,14 +820,40 @@ class BridgeWorker(threading.Thread):
                         (ly, ry) if output_mode == "xbox" else (-ly, -ry)
                     )
                     virtual_pad.left_joystick_float(
-                        x_value_float=lx, y_value_float=output_ly
+                        x_value_float=clamp_signed_unit(lx),
+                        y_value_float=clamp_signed_unit(output_ly),
                     )
                     virtual_pad.right_joystick_float(
-                        x_value_float=rx, y_value_float=output_ry
+                        x_value_float=clamp_signed_unit(rx),
+                        y_value_float=clamp_signed_unit(output_ry),
                     )
-                    virtual_pad.left_trigger_float(value_float=lt)
-                    virtual_pad.right_trigger_float(value_float=rt)
-                    virtual_pad.update()
+                    virtual_pad.left_trigger_float(value_float=clamp_unit(lt))
+                    virtual_pad.right_trigger_float(value_float=clamp_unit(rt))
+                    should_commit_report = not (
+                        output_mode == "virtual_ds4"
+                        and profile_settings["ds4_compatibility_mode"]
+                    ) or ds4_report_gate.should_send(bytes(virtual_pad.report), now)
+                    if should_commit_report:
+                        try:
+                            virtual_pad.update()
+                        except Exception as exc:
+                            LOGGER.exception("Virtual controller report update failed")
+                            if macro_player.active:
+                                macro_player.cancel()
+                                self.post("macro", {"state": "cancelled"})
+                            released_pad = virtual_pad
+                            virtual_pad = None
+                            release_virtual_pad(released_pad)
+                            close_active_reader(active, "virtual report update error")
+                            active = None
+                            self.last_buttons.clear()
+                            self.last_published_buttons = None
+                            self.post(
+                                "error",
+                                f"Virtueller Controller wurde nach einem Ausgabefehler sicher beendet: {exc}",
+                            )
+                            last_scan = time.monotonic()
+                            continue
 
                 if button_capture["reader"] is not None:
                     try:
@@ -719,8 +874,14 @@ class BridgeWorker(threading.Thread):
                         if not button_monitor["reader"].attached():
                             close_button_monitor()
                         else:
+                            monitor_reader = button_monitor["reader"]
+                            monitor_analog = monitor_reader.read_analog()
                             publish_button_states(
-                                button_monitor["reader"].read_buttons()
+                                monitor_reader.read_buttons()
+                                | {
+                                    "left_trigger": monitor_analog["lt"] >= 0.08,
+                                    "right_trigger": monitor_analog["rt"] >= 0.08,
+                                }
                             )
                     except Exception:
                         LOGGER.exception("Live controller monitoring failed")
@@ -732,16 +893,10 @@ class BridgeWorker(threading.Thread):
             if button_capture["deadline"]:
                 finish_button_capture("cancelled")
             close_button_monitor()
-            if active:
-                try:
-                    virtual_pad.reset()
-                    virtual_pad.update()
-                    active.close()
-                except Exception:
-                    LOGGER.debug(
-                        "Could not release active controller during bridge shutdown",
-                        exc_info=True,
-                    )
+            released_pad = virtual_pad
+            virtual_pad = None
+            release_virtual_pad(released_pad)
+            close_active_reader(active, "bridge shutdown")
             controller_api.quit()
             pygame.quit()
             LOGGER.info("SDL shutdown complete")

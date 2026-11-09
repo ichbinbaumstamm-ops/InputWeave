@@ -63,6 +63,23 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertEqual(original["buttons"]["touchpad"], "unmapped")
         self.assertEqual(updated["buttons"]["touchpad"], "touchpad")
 
+    def test_trigger_mapping_survives_save_and_reload(self):
+        with TemporaryDirectory() as temporary_directory:
+            profile_file = Path(temporary_directory) / "profiles.json"
+            store = rocket_league_store()
+            store["profiles"]["Rocket League"]["triggers"] = {
+                "left_trigger": "right_trigger",
+                "right_trigger": "unmapped",
+            }
+
+            write_profile_store(profile_file, store)
+            loaded = load_profile_store(profile_file, LOGGER)
+
+            self.assertEqual(
+                loaded["profiles"]["Rocket League"]["triggers"],
+                {"left_trigger": "right_trigger", "right_trigger": "unmapped"},
+            )
+
     def test_failed_write_leaves_the_existing_profile_file_unchanged(self):
         with TemporaryDirectory() as temporary_directory:
             profile_file = Path(temporary_directory) / "profiles.json"

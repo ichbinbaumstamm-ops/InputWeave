@@ -89,13 +89,14 @@ The check scans current files (including untracked files), scans Git history whe
 
 ## Automatic GitHub releases
 
-The GitHub Actions workflow in `.github/workflows/release.yml` builds the portable Windows executable and publishes it as a GitHub Release whenever a version tag such as `v1.0.0` is pushed. It runs the release security check first; any finding or error stops publication. The workflow needs GitHub Actions enabled and permission to write repository contents. It uses the repository's built-in `GITHUB_TOKEN` and does not need a personal access token.
+The GitHub Actions workflow in `.github/workflows/release.yml` builds the portable Windows executable and publishes it as a GitHub Release whenever a version tag such as `v1.0.1` is pushed. It runs the release security check first; any finding or error stops publication. The workflow needs GitHub Actions enabled and permission to write repository contents. It uses the repository's built-in `GITHUB_TOKEN` and does not need a personal access token.
 
-To publish version 1.0, first commit the reviewed release-ready source to the intended default branch with `pyproject.toml` set to `1.0.0`. Make sure the GitHub repository contains the workflow and all build resources. Run `./scripts/release-check.ps1` locally, review the exact commit, repository, and target branch, then create and push the version tag only after explicitly deciding to publish:
+To publish a new version, first commit the reviewed release-ready source to the intended default branch with `pyproject.toml` set to the matching release version. Make sure the GitHub repository contains the workflow and all build resources. Run `./scripts/release-check.ps1` locally, review the exact commit, repository, and target branch, then create and push the version tag only after explicitly deciding to publish. For `v1.0.1`:
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git push origin main
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
-Pushing the tag starts the workflow and creates a GitHub Release with generated notes and `InputWeave-v1.0.0.exe`. Review the Actions run and release page to confirm publication.
+Pushing the tag starts the workflow and creates a GitHub Release with generated notes and `InputWeave-v1.0.1.exe`. Review the Actions run and release page to confirm publication.

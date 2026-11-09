@@ -26,11 +26,14 @@ from inputweave.controls import (
     DEFAULT_BUTTON_MAPPING,
     OUTPUT_MODES,
     STANDARD_BUTTONS,
+    TRIGGER_TARGETS,
     available_target_ids,
     default_output_mode,
     normalized_mapping,
     normalized_settings,
+    normalized_trigger_mapping,
     target_label,
+    trigger_target_label,
 )
 from inputweave.hidhide import (
     HIDHIDE_INSTALLER_NAME,
@@ -446,6 +449,12 @@ class InputWeaveApp:
         self.devices: list[dict[str, object]] = []
         self.running = False
         self.running_output_mode: str | None = None
+        # A virtual controller is removed asynchronously by ViGEmBus.  Keep the
+        # Start button disabled until the bridge confirms its previous output
+        # was released; creating a new target too early can leave a stale
+        # controller registered with Windows.
+        self.stop_pending = False
+        self.restart_after_stop = False
         self._closing = False
         self.button_capture_handler = None
         self.button_state_handler = None
@@ -941,19 +950,29 @@ class InputWeaveApp:
                 "InputWeave wird automatisch in HidHide freigegeben. Für genau ein Gerät im Spiel: nur das physische Gamepad in HidHide verbergen."
             )
             button_text = (
-                "Virtuelle Ausgabe stoppen"
-                if self.running
-                else "PlayStation-Ausgabe starten"
+                "Virtuelle Ausgabe wird gestoppt …"
+                if self.stop_pending
+                else (
+                    "Virtuelle Ausgabe stoppen"
+                    if self.running
+                    else "PlayStation-Ausgabe starten"
+                )
             )
             self.set_localized_widget(self.start_button, button_text)
             self.start_button.configure(
-                state="normal" if self.running or self.devices else "disabled"
+                state="normal"
+                if not self.stop_pending and (self.running or self.devices)
+                else "disabled"
             )
             self.device_box.configure(
-                state="disabled" if self.running or not self.devices else "readonly"
+                state="disabled"
+                if self.running or self.stop_pending or not self.devices
+                else "readonly"
             )
             self.refresh_button.configure(
-                state="normal" if not self.running else "disabled"
+                state="normal"
+                if not self.running and not self.stop_pending
+                else "disabled"
             )
         else:
             note = (
@@ -961,19 +980,29 @@ class InputWeaveApp:
                 "nur das physische Gamepad in HidHide verbergen; InputWeave wird automatisch freigegeben und die virtuelle Ausgabe bleibt sichtbar."
             )
             button_text = (
-                "Virtuelle Ausgabe stoppen"
-                if self.running
-                else "Xbox-Emulation starten"
+                "Virtuelle Ausgabe wird gestoppt …"
+                if self.stop_pending
+                else (
+                    "Virtuelle Ausgabe stoppen"
+                    if self.running
+                    else "Xbox-Emulation starten"
+                )
             )
             self.set_localized_widget(self.start_button, button_text)
             self.start_button.configure(
-                state="normal" if self.running or self.devices else "disabled"
+                state="normal"
+                if not self.stop_pending and (self.running or self.devices)
+                else "disabled"
             )
             self.device_box.configure(
-                state="disabled" if self.running or not self.devices else "readonly"
+                state="disabled"
+                if self.running or self.stop_pending or not self.devices
+                else "readonly"
             )
             self.refresh_button.configure(
-                state="normal" if not self.running else "disabled"
+                state="normal"
+                if not self.running and not self.stop_pending
+                else "disabled"
             )
         self.set_localized_widget(self.mode_note, note)
 
@@ -1232,7 +1261,7 @@ class InputWeaveApp:
         self.set_localized_title(
             dialog, "Einstellungen – {profile}", profile=self.active_profile_name
         )
-        self.size_dialog(dialog, 560, 610, 520, 560)
+        self.size_dialog(dialog, 560, 670, 520, 590)
         dialog.transient(self.root)
         dialog.grab_set()
 
@@ -1258,11 +1287,23 @@ class InputWeaveApp:
             ).pack(anchor="w", pady=(0, 12))
 
         drift_var = tk.BooleanVar(value=settings["drift_compensation"])
+        ds4_compatibility_var = tk.BooleanVar(value=settings["ds4_compatibility_mode"])
         invert_left_var = tk.BooleanVar(value=settings["invert_left_y"])
         invert_right_var = tk.BooleanVar(value=settings["invert_right_y"])
         ToggleSwitch(frame, "Drift-Ausgleich aktivieren", drift_var).pack(
             anchor="w", pady=4
         )
+        ToggleSwitch(
+            frame,
+            "DS4-Stabilitätsmodus für ARC Raiders",
+            ds4_compatibility_var,
+        ).pack(anchor="w", pady=4)
+        ttk.Label(
+            frame,
+            text="Begrenzt die virtuelle PS4-Ausgabe auf 60 Hz und bündelt identische Reports. Touchpad-Klick, Trigger und Tastenbelegung bleiben aktiv.",
+            style="SubTitle.TLabel",
+            wraplength=500,
+        ).pack(anchor="w", pady=(0, 5))
         ToggleSwitch(
             frame, "Linke Y-Achse zusätzlich invertieren", invert_left_var
         ).pack(anchor="w", pady=4)
@@ -1372,6 +1413,7 @@ class InputWeaveApp:
             updated = previous.copy()
             updated.update(
                 {
+                    "ds4_compatibility_mode": ds4_compatibility_var.get(),
                     "drift_compensation": drift_var.get(),
                     "invert_left_y": invert_left_var.get(),
                     "invert_right_y": invert_right_var.get(),
@@ -1409,6 +1451,7 @@ class InputWeaveApp:
             pending_save[0] = dialog.after(150, persist_settings)
 
         for variable in (
+            ds4_compatibility_var,
             drift_var,
             invert_left_var,
             invert_right_var,
@@ -1487,6 +1530,11 @@ class InputWeaveApp:
             str(device.get("mapping_key", "")), {}
         )
         return normalized_axis_mapping(stored, descriptor)
+
+    def current_trigger_mapping(self) -> dict[str, str]:
+        """Return the active profile's analog L2/R2 routing."""
+        profile = self.profiles[self.active_profile_name]
+        return normalized_trigger_mapping(profile.get("triggers", {}))
 
     def current_macros(self, device: dict[str, object] | None = None) -> list[dict]:
         device = device or self.selected_device()
@@ -1569,12 +1617,16 @@ class InputWeaveApp:
             return False
 
     def apply_profile_to_bridge(self) -> None:
+        selected_mode = self.current_settings()["output_mode"]
+        if self.stop_pending:
+            # Apply the most recently selected profile once the bridge has
+            # confirmed that its old virtual controller no longer exists.
+            self.restart_after_stop = selected_mode != "direct" and bool(self.devices)
+            self.refresh_output_controls()
+            return
         if self.running:
-            selected_mode = self.current_settings()["output_mode"]
             if selected_mode != self.running_output_mode:
-                self.commands.put(("stop", None))
-                self.running = False
-                self.running_output_mode = None
+                self.request_bridge_stop(restart=selected_mode != "direct")
                 if selected_mode == "direct":
                     self.set_textvar(
                         self.status,
@@ -1585,9 +1637,6 @@ class InputWeaveApp:
                         self.status,
                         "Ausgabemodus geändert – virtuelle Ausgabe startet neu.",
                     )
-                self.refresh_output_controls()
-                if selected_mode != "direct" and self.devices:
-                    self.root.after(120, self.toggle)
                 return
             self.commands.put(
                 (
@@ -1596,6 +1645,7 @@ class InputWeaveApp:
                         "profile_name": self.active_profile_name,
                         "mapping": self.current_mapping(),
                         "axis_mapping": self.current_axis_mapping(),
+                        "trigger_mapping": self.current_trigger_mapping(),
                         "settings": self.current_settings(),
                         "macros": self.current_macros(),
                     },
@@ -1648,6 +1698,7 @@ class InputWeaveApp:
             "buttons": normalized_mapping(
                 self.profiles[self.active_profile_name].get("buttons", {})
             ),
+            "triggers": self.current_trigger_mapping(),
             "device_mappings": {},
             "device_axis_mappings": {},
             "macros": [],
@@ -2449,11 +2500,22 @@ class InputWeaveApp:
             target_label(target_id, output_mode, self.language)
             for target_id in target_ids
         ]
+        trigger_target_ids = list(TRIGGER_TARGETS)
+        trigger_target_labels = {
+            trigger_target_label(target_id, output_mode, self.language): target_id
+            for target_id in trigger_target_ids
+        }
+        trigger_target_values = [
+            trigger_target_label(target_id, output_mode, self.language)
+            for target_id in trigger_target_ids
+        ]
         selectors: dict[str, ttk.Combobox] = {}
+        trigger_selectors: dict[str, ttk.Combobox] = {}
         axis_selectors: dict[str, ttk.Combobox] = {}
         is_raw_device = device is not None and device["kind"] == "raw"
         device_key = str(device.get("mapping_key", "")) if is_raw_device else None
         axis_mapping = self.current_axis_mapping(device) if is_raw_device else {}
+        trigger_mapping = self.current_trigger_mapping()
         save_feedback_var = tk.StringVar(value="")
         self._track_textvar(save_feedback_var)
 
@@ -2485,6 +2547,28 @@ class InputWeaveApp:
                 axis_id: None if selector.current() <= 0 else selector.current() - 1
                 for axis_id, selector in axis_selectors.items()
             }
+            updated_triggers = normalized_trigger_mapping(trigger_mapping)
+            for source_id, selector in trigger_selectors.items():
+                selected_index = selector.current()
+                target_id = (
+                    trigger_target_ids[selected_index]
+                    if 0 <= selected_index < len(trigger_target_ids)
+                    else trigger_target_labels.get(selector.get())
+                )
+                if target_id is None:
+                    self.set_textvar(
+                        save_feedback_var,
+                        "Eine Trigger-Belegung ist ungültig und wurde nicht gespeichert.",
+                    )
+                    LOGGER.error(
+                        "Could not resolve displayed trigger mapping profile=%s source=%s value=%r index=%s",
+                        self.active_profile_name,
+                        source_id,
+                        selector.get(),
+                        selected_index,
+                    )
+                    return False
+                updated_triggers[source_id] = target_id
             profile_name = self.active_profile_name
             previous_profile = self.profiles[profile_name]
             self.profiles[profile_name] = updated_mapping_profile(
@@ -2493,6 +2577,7 @@ class InputWeaveApp:
                 defaults,
                 device_key=device_key,
                 axis_mapping=updated_axes,
+                trigger_mapping=updated_triggers,
             )
             if not self.persist_profiles():
                 self.profiles[profile_name] = previous_profile
@@ -2517,6 +2602,13 @@ class InputWeaveApp:
                     raise ValueError(
                         "The stored mapping differs from the selected mapping"
                     )
+                if (
+                    normalized_trigger_mapping(written_profile.get("triggers", {}))
+                    != updated_triggers
+                ):
+                    raise ValueError(
+                        "The stored trigger mapping differs from the selected mapping"
+                    )
             except (KeyError, ValueError, TypeError):
                 LOGGER.exception(
                     "Mapping read-back verification failed for profile %s", profile_name
@@ -2540,10 +2632,13 @@ class InputWeaveApp:
             mapping.update(updated)
             axis_mapping.clear()
             axis_mapping.update(updated_axes)
+            trigger_mapping.clear()
+            trigger_mapping.update(updated_triggers)
             LOGGER.info(
-                "Button mapping saved for profile %s: %s",
+                "Button mapping saved for profile %s: buttons=%s triggers=%s",
                 self.active_profile_name,
                 updated,
+                updated_triggers,
             )
             self.set_textvar(
                 save_feedback_var,
@@ -2627,7 +2722,12 @@ class InputWeaveApp:
         controller_canvas.pack(fill="x", expand=True, pady=(4, 0))
         pressed_state: dict[str, bool] = {}
         selected_source: list[str | None] = [source_rows[0][0] if source_rows else None]
-        source_labels = {source_id: label for source_id, label, _ in source_rows}
+        trigger_rows = [
+            ("left_trigger", axis_label("left_trigger", self.language), None),
+            ("right_trigger", axis_label("right_trigger", self.language), None),
+        ]
+        display_rows = [*source_rows, *trigger_rows]
+        source_labels = {source_id: label for source_id, label, _ in display_rows}
         macro_triggers = {
             trigger
             for macro in macros
@@ -2643,7 +2743,7 @@ class InputWeaveApp:
                     source_id, control_label(source_id, self.language, family)
                 )
             )
-            selector = selectors.get(source_id)
+            selector = selectors.get(source_id) or trigger_selectors.get(source_id)
             if selector is not None:
                 selector.focus_set()
             draw_controller()
@@ -2680,6 +2780,8 @@ class InputWeaveApp:
                 width=2,
             )
             semantic_positions = {
+                "left_trigger": (250, 20, "rect"),
+                "right_trigger": (510, 20, "rect"),
                 "left_shoulder": (250, 45, "rect"),
                 "right_shoulder": (510, 45, "rect"),
                 "left_stick": (265, 132, "stick"),
@@ -2745,7 +2847,7 @@ class InputWeaveApp:
                 {"south": "A/✕", "east": "B/○", "west": "X/□", "north": "Y/△"},
             )
             family_symbols = symbols.get(family, symbols["default"])
-            for source_id, _label, _button in source_rows:
+            for source_id, _label, _button in display_rows:
                 base_id = source_id
                 if source_id.startswith("button_"):
                     try:
@@ -2803,8 +2905,14 @@ class InputWeaveApp:
                     item = controller_canvas.create_rectangle(
                         x1, y1, x2, y2, fill=fill, outline=outline, width=2
                     )
+                    fallback_symbols = {
+                        "left_trigger": "L2",
+                        "right_trigger": "R2",
+                        "left_shoulder": "L1",
+                        "right_shoulder": "R1",
+                    }
                     text_value = family_symbols.get(
-                        base_id, "L1" if base_id == "left_shoulder" else "R1"
+                        base_id, fallback_symbols.get(base_id, base_id)
                     )
                 else:
                     rx, ry = radius * sx, radius * sy
@@ -2919,6 +3027,12 @@ class InputWeaveApp:
             for axis_id, selector in axis_selectors.items():
                 axis_index = axis_mapping.get(axis_id)
                 selector.current(0 if axis_index is None else int(axis_index) + 1)
+            for source_id, selector in trigger_selectors.items():
+                target_id = trigger_mapping.get(source_id, "unmapped")
+                try:
+                    selector.current(trigger_target_ids.index(target_id))
+                except ValueError:
+                    selector.current(trigger_target_ids.index("unmapped"))
 
         def assign_macro(source_id: str) -> None:
             dialog.grab_release()
@@ -2975,6 +3089,51 @@ class InputWeaveApp:
                     "Änderung konnte nicht gespeichert werden. Details stehen im Protokoll.",
                 )
 
+        def on_trigger_target_selected(source_id: str) -> None:
+            selector = trigger_selectors[source_id]
+            selected_index = selector.current()
+            selected_target = (
+                trigger_target_ids[selected_index]
+                if 0 <= selected_index < len(trigger_target_ids)
+                else trigger_target_labels.get(selector.get())
+            )
+            LOGGER.info(
+                "Trigger mapping selection profile=%s source=%s target=%s index=%s",
+                self.active_profile_name,
+                source_id,
+                selected_target,
+                selected_index,
+            )
+            if selected_target is None:
+                self.set_textvar(
+                    save_feedback_var,
+                    "Diese Trigger-Auswahl konnte nicht zugeordnet werden. Bitte erneut wählen.",
+                )
+                return
+            previous_mapping = trigger_mapping.copy()
+            trigger_mapping[source_id] = selected_target
+            try:
+                if not save_mapping(close_after_save=False):
+                    trigger_mapping.clear()
+                    trigger_mapping.update(previous_mapping)
+                    restore_mapping_controls()
+                    return
+                select_source(source_id)
+            except Exception:
+                trigger_mapping.clear()
+                trigger_mapping.update(previous_mapping)
+                restore_mapping_controls()
+                LOGGER.exception(
+                    "Automatic trigger mapping save failed for profile=%s source=%s target=%s",
+                    self.active_profile_name,
+                    source_id,
+                    selected_target,
+                )
+                self.set_textvar(
+                    save_feedback_var,
+                    "Trigger-Änderung konnte nicht gespeichert werden. Details stehen im Protokoll.",
+                )
+
         for row_index, (source_id, source_label, _source_button) in enumerate(
             source_rows, start=1
         ):
@@ -3009,6 +3168,51 @@ class InputWeaveApp:
             )
             macro_button.grid(row=row_index, column=2, sticky="ew", padx=(8, 0), pady=3)
             macro_buttons[source_id] = macro_button
+
+        trigger_heading_row = len(source_rows) + 1
+        ttk.Separator(content, orient="horizontal").grid(
+            row=trigger_heading_row, column=0, columnspan=3, sticky="ew", pady=(10, 5)
+        )
+        ttk.Label(
+            content, text=self.t("L2/R2 · analoge Trigger"), style="Section.TLabel"
+        ).grid(
+            row=trigger_heading_row + 1,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            pady=(0, 4),
+        )
+        for trigger_row, (source_id, source_label, _source_button) in enumerate(
+            trigger_rows, start=trigger_heading_row + 2
+        ):
+            source_widget = ttk.Label(
+                content, text=source_label, style="Card.TLabel", cursor="hand2"
+            )
+            source_widget.grid(
+                row=trigger_row, column=0, sticky="w", padx=(0, 16), pady=3
+            )
+            source_widget.bind(
+                "<Button-1>", lambda _event, source=source_id: select_source(source)
+            )
+            selector = ttk.Combobox(
+                content,
+                state="readonly",
+                style="Dark.TCombobox",
+                values=trigger_target_values,
+            )
+            try:
+                selector.current(trigger_target_ids.index(trigger_mapping[source_id]))
+            except ValueError:
+                selector.current(trigger_target_ids.index("unmapped"))
+            selector.grid(row=trigger_row, column=1, sticky="ew", pady=3)
+            trigger_selectors[source_id] = selector
+            selector.bind(
+                "<<ComboboxSelected>>",
+                lambda _event, source=source_id: on_trigger_target_selected(source),
+            )
+            ttk.Label(content, text="—", style="CardMuted.TLabel").grid(
+                row=trigger_row, column=2, sticky="ew", padx=(8, 0), pady=3
+            )
 
         if selected_source[0] is not None:
             select_source(selected_source[0])
@@ -3143,12 +3347,27 @@ class InputWeaveApp:
                 error=str(exc),
             )
 
+    def request_bridge_stop(self, restart: bool = False) -> None:
+        """Stop the worker and wait for its explicit release confirmation."""
+        if self.stop_pending:
+            self.restart_after_stop = restart
+            return
+        self.stop_pending = True
+        self.restart_after_stop = restart
+        self.commands.put(("stop", None))
+        self.running = False
+        self.running_output_mode = None
+        self.refresh_output_controls()
+
     def toggle(self) -> None:
+        if self.stop_pending:
+            self.set_textvar(
+                self.status,
+                "Virtuelle Ausgabe wird noch vollständig beendet …",
+            )
+            return
         if self.running:
-            self.commands.put(("stop", None))
-            self.running = False
-            self.running_output_mode = None
-            self.refresh_output_controls()
+            self.request_bridge_stop()
             self.set_textvar(self.status, "Virtuelle Ausgabe wird gestoppt.")
             return
 
@@ -3172,6 +3391,7 @@ class InputWeaveApp:
                     "profile_name": self.active_profile_name,
                     "mapping": self.current_mapping(device),
                     "axis_mapping": self.current_axis_mapping(device),
+                    "trigger_mapping": self.current_trigger_mapping(),
                     "settings": self.current_settings(),
                     "macros": self.current_macros(device),
                 },
@@ -3179,6 +3399,7 @@ class InputWeaveApp:
         )
         self.running = True
         self.running_output_mode = output_mode
+        self.restart_after_stop = False
         self.refresh_output_controls()
         self.set_textvar(
             self.status,
@@ -3265,14 +3486,36 @@ class InputWeaveApp:
                         )
                 else:
                     self.set_textvar(self.status, payload)
-                if payload == "Gestoppt." or payload.startswith("Controller getrennt"):
+                if payload == "Gestoppt.":
+                    should_restart = (
+                        self.stop_pending
+                        and self.restart_after_stop
+                        and not self._closing
+                        and self.current_settings()["output_mode"] != "direct"
+                        and bool(self.devices)
+                    )
+                    self.stop_pending = False
+                    self.restart_after_stop = False
                     self.running = False
                     self.running_output_mode = None
+                    self.refresh_output_controls()
+                    if should_restart:
+                        # ViGEmBus removes the kernel device immediately before
+                        # this status event.  Keep a short UI-side settling
+                        # window before adding a new target.
+                        self.root.after(250, self.toggle)
+                elif payload.startswith("Controller getrennt"):
+                    self.running = False
+                    self.running_output_mode = None
+                    self.stop_pending = False
+                    self.restart_after_stop = False
                     self.refresh_output_controls()
             elif kind == "error":
                 self.set_textvar(self.status, payload)
                 self.running = False
                 self.running_output_mode = None
+                self.stop_pending = False
+                self.restart_after_stop = False
                 self.refresh_output_controls()
             elif kind == "input":
                 visible = payload.removeprefix("Erkannte Taste(n): ")

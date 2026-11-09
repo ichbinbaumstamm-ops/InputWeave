@@ -9,13 +9,23 @@ from inputweave.input_devices import (
 
 
 class FakeJoystick:
-    def __init__(self, name, guid, axes=6, buttons=14, hats=1, pressed_buttons=()):
+    def __init__(
+        self,
+        name,
+        guid,
+        axes=6,
+        buttons=14,
+        hats=1,
+        pressed_buttons=(),
+        axis_values=None,
+    ):
         self.name = name
         self.guid = guid
         self.axes = axes
         self.buttons = buttons
         self.hats = hats
         self.pressed_buttons = set(pressed_buttons)
+        self.axis_values = axis_values or {}
         self.instance_id = 100
         self.closed = False
 
@@ -43,6 +53,9 @@ class FakeJoystick:
     def get_hat(self, _index):
         return (0, 0)
 
+    def get_axis(self, index):
+        return self.axis_values.get(index, 0.0)
+
     def quit(self):
         self.closed = True
 
@@ -59,19 +72,26 @@ class FakeJoystickApi:
 
 
 class FakeControllerApi:
-    def __init__(self, standardized_indices):
+    def __init__(self, standardized_indices, controller=None):
         self.standardized_indices = set(standardized_indices)
+        self.controller = controller or FakeController()
 
     def is_controller(self, index):
         return index in self.standardized_indices
 
     def Controller(self, _index):
-        return FakeController()
+        return self.controller
 
 
 class FakeController:
+    def __init__(self, axis_values=None):
+        self.axis_values = axis_values or {}
+
     def get_button(self, _index):
         return False
+
+    def get_axis(self, index):
+        return self.axis_values.get(index, 0)
 
     def attached(self):
         return True
@@ -85,7 +105,7 @@ class FakePygame:
         self.joystick = FakeJoystickApi(devices)
 
     def __getattr__(self, name):
-        if name.startswith("CONTROLLER_BUTTON_"):
+        if name.startswith(("CONTROLLER_BUTTON_", "CONTROLLER_AXIS_")):
             return name
         raise AttributeError(name)
 
@@ -181,6 +201,41 @@ class InputDiscoveryTests(unittest.TestCase):
         self.assertTrue(buttons["touchpad"])
         self.assertNotIn("button_15", buttons)
         self.assertNotIn("button_4", buttons)
+
+    def test_reader_clamps_invalid_axis_data_before_virtual_output(self):
+        joystick = FakeJoystick(
+            "Wireless Controller",
+            "030000004c050000c405000000010000",
+            axis_values={0: 2.0, 1: float("inf"), 2: float("nan"), 3: -2.0},
+        )
+        controller = FakeController(
+            {
+                "CONTROLLER_AXIS_LEFTX": 40000,
+                "CONTROLLER_AXIS_LEFTY": float("inf"),
+                "CONTROLLER_AXIS_RIGHTX": float("nan"),
+                "CONTROLLER_AXIS_RIGHTY": -40000,
+                "CONTROLLER_AXIS_TRIGGERLEFT": 50000,
+                "CONTROLLER_AXIS_TRIGGERRIGHT": -1,
+            }
+        )
+        device = InputDevice(
+            index=0,
+            name="Wireless Controller",
+            family="PlayStation",
+            kind="standard",
+            guid=joystick.guid,
+            axes=6,
+            buttons=21,
+            hats=0,
+        )
+        reader = ControllerReader(
+            FakePygame([joystick]), FakeControllerApi([0], controller), device
+        )
+
+        self.assertEqual(
+            reader.read_analog(),
+            {"lx": 1.0, "ly": 0.0, "rx": 0.0, "ry": 1.0, "lt": 1.0, "rt": 0.0},
+        )
 
 
 if __name__ == "__main__":

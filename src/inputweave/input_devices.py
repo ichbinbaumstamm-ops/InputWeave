@@ -7,7 +7,12 @@ import statistics
 import time
 from dataclasses import asdict, dataclass
 
-from .controls import STANDARD_BUTTONS, default_raw_mapping
+from .controls import (
+    STANDARD_BUTTONS,
+    clamp_signed_unit,
+    clamp_unit,
+    default_raw_mapping,
+)
 from .localization import control_label, target_label, translate
 
 LOGGER = logging.getLogger("InputWeave")
@@ -285,7 +290,7 @@ class ControllerReader:
         )
         if mapped_axis is None or mapped_axis >= self.device.axes:
             return 0.0
-        value = float(self.joystick.get_axis(mapped_axis))
+        value = clamp_signed_unit(self.joystick.get_axis(mapped_axis))
         samples = self.trigger_samples[trigger_index]
         if self.trigger_rest[trigger_index] is None:
             if len(samples) < 30:
@@ -296,22 +301,22 @@ class ControllerReader:
         if rest is None:
             rest = value
         if rest < -0.55:
-            return max(0.0, min(1.0, (value + 1.0) / 2.0))
+            return clamp_unit((value + 1.0) / 2.0)
         if rest > 0.55:
-            return max(0.0, min(1.0, (rest - value) / 2.0))
-        return max(0.0, min(1.0, value))
+            return clamp_unit((rest - value) / 2.0)
+        return clamp_unit(value)
 
     def read_analog(self) -> dict[str, float]:
         if self.controller is not None:
             c = self.pygame
             axis = self.controller.get_axis
             return {
-                "lx": axis(c.CONTROLLER_AXIS_LEFTX) / 32768.0,
-                "ly": -axis(c.CONTROLLER_AXIS_LEFTY) / 32768.0,
-                "rx": axis(c.CONTROLLER_AXIS_RIGHTX) / 32768.0,
-                "ry": -axis(c.CONTROLLER_AXIS_RIGHTY) / 32768.0,
-                "lt": max(0.0, axis(c.CONTROLLER_AXIS_TRIGGERLEFT) / 32768.0),
-                "rt": max(0.0, axis(c.CONTROLLER_AXIS_TRIGGERRIGHT) / 32768.0),
+                "lx": clamp_signed_unit(axis(c.CONTROLLER_AXIS_LEFTX) / 32768.0),
+                "ly": clamp_signed_unit(-axis(c.CONTROLLER_AXIS_LEFTY) / 32768.0),
+                "rx": clamp_signed_unit(axis(c.CONTROLLER_AXIS_RIGHTX) / 32768.0),
+                "ry": clamp_signed_unit(-axis(c.CONTROLLER_AXIS_RIGHTY) / 32768.0),
+                "lt": clamp_unit(axis(c.CONTROLLER_AXIS_TRIGGERLEFT) / 32768.0),
+                "rt": clamp_unit(axis(c.CONTROLLER_AXIS_TRIGGERRIGHT) / 32768.0),
             }
 
         joystick = self.joystick
@@ -321,7 +326,7 @@ class ControllerReader:
         def axis_value(control_id: str) -> float:
             index = self.axis_mapping.get(control_id)
             return (
-                float(joystick.get_axis(index))
+                clamp_signed_unit(joystick.get_axis(index))
                 if index is not None and index < self.device.axes
                 else 0.0
             )
