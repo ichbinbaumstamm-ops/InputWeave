@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import os
 import queue
 import statistics
 import threading
@@ -12,6 +13,7 @@ import time
 
 from .controls import (
     DEFAULT_BUTTON_MAPPING,
+    DEFAULT_PROFILE_NAME,
     DS4_BUTTON_TARGET_ENUMS,
     DS4_DPAD_ENUMS,
     TARGET_BUTTONS,
@@ -57,6 +59,8 @@ class BridgeWorker(threading.Thread):
         self.events.put((kind, payload))
 
     def run(self) -> None:
+        # SDL2 defaults to leaving its Bluetooth Steam Controller driver off.
+        os.environ.setdefault("SDL_JOYSTICK_HIDAPI_STEAM", "1")
         try:
             import pygame
             import pygame._sdl2.controller as controller_api
@@ -65,19 +69,9 @@ class BridgeWorker(threading.Thread):
             self.post("error", f"Pygame fehlt oder konnte nicht geladen werden: {exc}")
             return
 
-        try:
-            import vgamepad as vg
-            from vgamepad.win import vigem_client
-        except Exception as exc:
-            LOGGER.exception("Could not import vgamepad")
-            self.post(
-                "error", f"vgamepad fehlt oder ViGEmBus ist nicht verfügbar: {exc}"
-            )
-            return
-
-        ManagedVDS4Gamepad, ManagedVX360Gamepad = managed_gamepad_types(
-            vg, vigem_client
-        )
+        # Importing vgamepad opens ViGEmBus. Keep input discovery available
+        # during first-run installation and retry on the next virtual start.
+        virtual_backend = None
 
         pygame.init()
         pygame.joystick.init()
@@ -91,7 +85,7 @@ class BridgeWorker(threading.Thread):
 
         active = None
         virtual_pad = None
-        active_profile = "Forza Horizon 6"
+        active_profile = DEFAULT_PROFILE_NAME
         output_mode = default_output_mode(active_profile)
         output_button_targets = {}
         ds4_trigger_buttons = {}
@@ -425,8 +419,16 @@ class BridgeWorker(threading.Thread):
                         )
                         creation_error = None
                         try:
+                            if virtual_backend is None:
+                                import vgamepad as vg
+                                from vgamepad.win import vigem_client
+
+                                virtual_backend = managed_gamepad_types(
+                                    vg, vigem_client
+                                )
+                            managed_ds4, managed_xbox = virtual_backend
                             if output_mode == "virtual_ds4":
-                                virtual_pad = ManagedVDS4Gamepad()
+                                virtual_pad = managed_ds4()
                                 output_button_targets = {
                                     target_id: getattr(vg.DS4_BUTTONS, enum_name)
                                     for target_id, enum_name in DS4_BUTTON_TARGET_ENUMS.items()
@@ -444,7 +446,7 @@ class BridgeWorker(threading.Thread):
                                         "Virtual DualShock 4 controller created"
                                     )
                             else:
-                                virtual_pad = ManagedVX360Gamepad()
+                                virtual_pad = managed_xbox()
                                 ds4_trigger_buttons = {}
                                 output_button_targets = {
                                     target_id: getattr(vg.XUSB_BUTTON, enum_name)

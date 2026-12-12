@@ -19,6 +19,7 @@ from typing import Any
 
 from .controls import (
     DEFAULT_BUTTON_MAPPING,
+    DEFAULT_PROFILE_NAME,
     DEFAULT_TRIGGER_MAPPING,
     normalized_mapping,
     normalized_settings,
@@ -30,7 +31,7 @@ from .macros import normalized_macros
 
 def default_profile_store() -> dict[str, Any]:
     """Return a fresh initial profile store."""
-    profile_name = "Forza Horizon 6"
+    profile_name = DEFAULT_PROFILE_NAME
     return {
         "language": "de",
         "active_profile": profile_name,

@@ -5,6 +5,7 @@ from inputweave.input_devices import (
     InputDevice,
     button_controls,
     discover_devices,
+    steam_controller_model,
 )
 
 
@@ -111,6 +112,26 @@ class FakePygame:
 
 
 class InputDiscoveryTests(unittest.TestCase):
+    def test_steam_controller_bluetooth_guid_distinguishes_hardware_and_virtual_pad(
+        self,
+    ):
+        legacy = FakeJoystick("Wireless Controller", "05000000de2800000611000000010000")
+        modern = FakeJoystick("Steam Controller", "05000000de2800000313000000010000")
+        virtual = FakeJoystick(
+            "Steam Virtual Gamepad", "03000000de280000ff11000000010000"
+        )
+        devices = discover_devices(
+            FakePygame([legacy, modern, virtual]), FakeControllerApi([0, 1, 2])
+        )
+
+        self.assertEqual(
+            [device.family for device in devices],
+            ["Steam Controller", "Steam Controller", "Standard-Gamepad"],
+        )
+        self.assertEqual(steam_controller_model(legacy.name, legacy.guid), "2015")
+        self.assertEqual(steam_controller_model(modern.name, modern.guid), "2026")
+        self.assertIsNone(steam_controller_model(virtual.name, virtual.guid))
+
     def test_discovers_standard_wireless_and_generic_joysticks(self):
         # A DualShock 4 over Bluetooth often reports this generic Windows name.
         wireless_ps4 = FakeJoystick(

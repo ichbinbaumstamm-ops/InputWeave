@@ -22,6 +22,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from inputweave.bridge import BridgeWorker
+from inputweave.controller_diagram import diagram_controls, draw_diagram
 from inputweave.controls import (
     DEFAULT_BUTTON_MAPPING,
     OUTPUT_MODES,
@@ -58,6 +59,7 @@ from inputweave.input_devices import (
     button_controls,
     inferred_button_mapping,
     normalized_axis_mapping,
+    steam_controller_model,
 )
 from inputweave.localization import (
     LANGUAGES,
@@ -2714,7 +2716,7 @@ class InputWeaveApp:
         selected_control_label.pack(side="left", padx=(12, 0))
         controller_canvas = tk.Canvas(
             controller_card,
-            height=190,
+            height=210,
             background="#111c2f",
             highlightthickness=0,
             borderwidth=0,
@@ -2745,223 +2747,35 @@ class InputWeaveApp:
             )
             selector = selectors.get(source_id) or trigger_selectors.get(source_id)
             if selector is not None:
+                # Bring the assigned row into view even when it is below the fold.
+                if canvas.winfo_ismapped():
+                    row_y = selector.winfo_y()
+                    visible_top = canvas.canvasy(0)
+                    visible_bottom = visible_top + canvas.winfo_height()
+                    if (
+                        row_y < visible_top
+                        or row_y + selector.winfo_height() > visible_bottom
+                    ):
+                        canvas.yview_moveto(row_y / max(1, content.winfo_height()))
                 selector.focus_set()
             draw_controller()
 
+        steam_model = (
+            steam_controller_model(str(device["name"]), str(device.get("guid", "")))
+            if device and family == "Steam Controller" and not is_raw_device
+            else None
+        )
+        diagram = diagram_controls(family, steam_model, is_raw_device, source_labels)
+
         def draw_controller() -> None:
-            controller_canvas.delete("all")
-            width = max(controller_canvas.winfo_width(), 760)
-            height = max(controller_canvas.winfo_height(), 190)
-            sx, sy = width / 760, height / 190
-
-            def point(x: float, y: float) -> tuple[float, float]:
-                return x * sx, y * sy
-
-            silhouette = [
-                point(x, y)
-                for x, y in (
-                    (160, 28),
-                    (600, 28),
-                    (645, 58),
-                    (710, 160),
-                    (650, 180),
-                    (565, 126),
-                    (195, 126),
-                    (110, 180),
-                    (50, 160),
-                    (115, 58),
-                )
-            ]
-            controller_canvas.create_polygon(
-                silhouette,
-                smooth=True,
-                fill="#18263b",
-                outline="#33445e",
-                width=2,
+            draw_diagram(
+                controller_canvas,
+                diagram,
+                pressed_state,
+                selected_source[0],
+                macro_triggers,
+                steam_model,
             )
-            semantic_positions = {
-                "left_trigger": (250, 20, "rect"),
-                "right_trigger": (510, 20, "rect"),
-                "left_shoulder": (250, 45, "rect"),
-                "right_shoulder": (510, 45, "rect"),
-                "left_stick": (265, 132, "stick"),
-                "right_stick": (495, 132, "stick"),
-                "dpad_up": (165, 92, "small"),
-                "dpad_down": (165, 130, "small"),
-                "dpad_left": (146, 111, "small"),
-                "dpad_right": (184, 111, "small"),
-                "back": (350, 64, "tiny"),
-                "start": (410, 64, "tiny"),
-                "guide": (380, 137, "tiny"),
-                "touchpad": (380, 93, "pad"),
-                "south": (580, 119, "face"),
-                "east": (602, 99, "face"),
-                "west": (558, 99, "face"),
-                "north": (580, 79, "face"),
-                "misc_1": (380, 54, "tiny"),
-                "paddle_1": (215, 160, "tiny"),
-                "paddle_2": (545, 160, "tiny"),
-                "paddle_3": (235, 160, "tiny"),
-                "paddle_4": (525, 160, "tiny"),
-            }
-            raw_positions = {
-                0: "south",
-                1: "east",
-                2: "west",
-                3: "north",
-                4: "left_shoulder",
-                5: "right_shoulder",
-                6: "back",
-                7: "start",
-                8: "left_stick",
-                9: "right_stick",
-                10: "guide",
-                11: "touchpad",
-            }
-            symbols = {
-                "PlayStation": {
-                    "south": "✕",
-                    "east": "○",
-                    "west": "□",
-                    "north": "△",
-                    "back": "SHARE",
-                    "start": "OPTIONS",
-                    "guide": "PS",
-                    "left_shoulder": "L1",
-                    "right_shoulder": "R1",
-                },
-                "Xbox": {
-                    "south": "A",
-                    "east": "B",
-                    "west": "X",
-                    "north": "Y",
-                    "back": "VIEW",
-                    "start": "MENU",
-                    "guide": "XBOX",
-                    "left_shoulder": "LB",
-                    "right_shoulder": "RB",
-                },
-            }
-            symbols.setdefault(
-                "default",
-                {"south": "A/✕", "east": "B/○", "west": "X/□", "north": "Y/△"},
-            )
-            family_symbols = symbols.get(family, symbols["default"])
-            for source_id, _label, _button in display_rows:
-                base_id = source_id
-                if source_id.startswith("button_"):
-                    try:
-                        raw_index = int(source_id.split("_")[1])
-                        if device and device.get("kind") == "standard":
-                            semantic_positions[source_id] = (
-                                330 + ((raw_index - 4) // 11) * 38,
-                                160,
-                                "tiny",
-                            )
-                            base_id = source_id
-                        else:
-                            base_id = raw_positions.get(raw_index, "")
-                        if raw_index >= 12 and not (
-                            device and device.get("kind") == "standard"
-                        ):
-                            semantic_positions[source_id] = (
-                                300 + ((raw_index - 12) % 7) * 28,
-                                158 + ((raw_index - 12) // 7) * 16,
-                                "tiny",
-                            )
-                            base_id = source_id
-                    except ValueError:
-                        base_id = ""
-                if source_id.startswith("hat_"):
-                    direction = source_id.split("_")[-1]
-                    base_id = f"dpad_{direction}"
-                if base_id not in semantic_positions:
-                    continue
-                x, y, shape = semantic_positions[base_id]
-                cx, cy = point(x, y)
-                pressed = pressed_state.get(source_id, False)
-                selected = selected_source[0] == source_id
-                fill = "#14b88a" if pressed else ("#0f4c64" if selected else "#26374f")
-                outline = (
-                    "#5eead4" if selected else ("#5f7898" if pressed else "#40536d")
-                )
-                radius = {"face": 14, "small": 9, "stick": 21, "tiny": 8}.get(shape, 0)
-                if shape == "pad":
-                    x1, y1 = point(x - 28, y - 11)
-                    x2, y2 = point(x + 28, y + 11)
-                    item = controller_canvas.create_rectangle(
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                        fill=fill,
-                        outline=outline,
-                        width=2,
-                    )
-                    text_value = "TOUCH"
-                elif shape == "rect":
-                    x1, y1 = point(x - 28, y - 8)
-                    x2, y2 = point(x + 28, y + 8)
-                    item = controller_canvas.create_rectangle(
-                        x1, y1, x2, y2, fill=fill, outline=outline, width=2
-                    )
-                    fallback_symbols = {
-                        "left_trigger": "L2",
-                        "right_trigger": "R2",
-                        "left_shoulder": "L1",
-                        "right_shoulder": "R1",
-                    }
-                    text_value = family_symbols.get(
-                        base_id, fallback_symbols.get(base_id, base_id)
-                    )
-                else:
-                    rx, ry = radius * sx, radius * sy
-                    item = controller_canvas.create_oval(
-                        cx - rx,
-                        cy - ry,
-                        cx + rx,
-                        cy + ry,
-                        fill=fill,
-                        outline=outline,
-                        width=2,
-                    )
-                    if base_id.startswith("dpad_"):
-                        text_value = {
-                            "dpad_up": "↑",
-                            "dpad_down": "↓",
-                            "dpad_left": "←",
-                            "dpad_right": "→",
-                        }[base_id]
-                    elif base_id in ("left_stick", "right_stick"):
-                        text_value = "L3" if base_id == "left_stick" else "R3"
-                    elif source_id.startswith("button_"):
-                        text_value = f"B{source_id.split('_')[1]}"
-                    else:
-                        text_value = family_symbols.get(
-                            base_id, source_labels.get(source_id, source_id)
-                        )
-                tag = f"control:{source_id}"
-                controller_canvas.addtag_withtag(tag, item)
-                controller_canvas.addtag_withtag(
-                    tag,
-                    controller_canvas.create_text(
-                        cx,
-                        cy,
-                        text=text_value,
-                        fill="#f1f5f9",
-                        font=("Segoe UI", 8, "bold"),
-                    ),
-                )
-                if source_id in macro_triggers:
-                    dot_x, dot_y = point(x + 11, y - 11)
-                    controller_canvas.create_oval(
-                        dot_x - 3,
-                        dot_y - 3,
-                        dot_x + 3,
-                        dot_y + 3,
-                        fill="#fbbf24",
-                        outline="",
-                    )
 
         def on_controller_click(event) -> None:
             for item in reversed(

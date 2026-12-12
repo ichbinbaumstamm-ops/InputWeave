@@ -95,6 +95,8 @@ DEFAULT_TRIGGER_MAPPING = {
 # this helps games that use digital trigger flags during input detection.
 DS4_DIGITAL_TRIGGER_THRESHOLD = 0.05
 
+DEFAULT_PROFILE_NAME = "Default"
+
 DEFAULT_PROFILE_SETTINGS = {
     "output_mode": "xbox",
     # Arc Raiders defaults to the guarded report path below. Other profiles

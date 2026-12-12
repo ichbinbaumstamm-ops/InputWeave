@@ -22,7 +22,7 @@ LOGGER.propagate = False
 
 def rocket_league_store() -> dict:
     store = default_profile_store()
-    profile = store["profiles"].pop("Forza Horizon 6")
+    profile = store["profiles"].pop(store["active_profile"])
     profile["settings"]["output_mode"] = "virtual_ds4"
     store["profiles"]["Rocket League"] = profile
     store["active_profile"] = "Rocket League"
@@ -30,6 +30,20 @@ def rocket_league_store() -> dict:
 
 
 class ProfileStoreTests(unittest.TestCase):
+    def test_fresh_install_has_only_default_mappings_and_no_custom_data(self):
+        with TemporaryDirectory() as temporary_directory:
+            profile_file = Path(temporary_directory) / "profiles.json"
+            store = load_profile_store(profile_file, LOGGER)
+
+        self.assertEqual(list(store["profiles"]), ["Default"])
+        self.assertEqual(store["active_profile"], "Default")
+        profile = store["profiles"]["Default"]
+        self.assertEqual(profile["buttons"], DEFAULT_BUTTON_MAPPING)
+        self.assertEqual(profile["macros"], [])
+        self.assertEqual(profile["device_macros"], {})
+        self.assertEqual(profile["device_mappings"], {})
+        self.assertEqual(profile["device_axis_mappings"], {})
+
     def test_touchpad_mapping_survives_save_and_reload(self):
         with TemporaryDirectory() as temporary_directory:
             profile_file = Path(temporary_directory) / "profiles.json"

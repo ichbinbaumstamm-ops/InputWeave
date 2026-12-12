@@ -11,6 +11,7 @@ InputWeave reads gamepads through Pygame and SDL. It uses SDL's standardized gam
 - SDL-recognized gamepads use consistent positional controls across PlayStation, Xbox, Nintendo, and other supported models. InputWeave identifies the device family and applies positional defaults automatically.
 - Raw SDL joystick devices are also listed. They receive a common starting layout for buttons, hats, and axes. Raw controls can be edited and saved per device and game profile; verify their order because generic HID devices do not report a universal layout.
 - InputWeave scans all devices SDL exposes; it does not restrict discovery to USB. Pair a Bluetooth controller in Windows first. Once Windows exposes it as a game controller, InputWeave reads and maps it through the same SDL path as a wired device. Bluetooth pairing and device-specific firmware support remain the responsibility of Windows and the controller.
+- The Steam Controller (2015) can use SDL2's Bluetooth HID driver. Put the controller in Bluetooth LE pairing mode in Windows. SDL2 exposes the right trackpad as right-stick axes and the two grip buttons as paddles. The 2026 Steam Controller uses a newer protocol. For that model, pair it in Steam and use Steam Input for the game. If Steam exposes an XInput gamepad to InputWeave, it will be listed as that gamepad. Native 2026 Bluetooth input and its extra controls are outside this release's SDL2 support. See [Valve's setup guide](https://help.steampowered.com/en/faqs/view/33E8-5EDF-24E6-4CFB).
 - The available virtual output identities are a virtual PlayStation 4 controller and a virtual Xbox 360 controller. Windows has no single generic virtual identity for every manufacturer's proprietary controller. Direct mode leaves the physical device visible and does not apply filters.
 - Gyro, touchpad movement, adaptive triggers, and manufacturer-specific features are not currently translated. The DualShock 4 touchpad click can be mapped to a virtual DS4 touchpad click. When using Xbox 360 output, map the physical touchpad click to an Xbox button because XInput has no touchpad control. SDL mappings that omit Share or touchpad expose their common HID fallback buttons in the PlayStation mapping editor.
 
@@ -41,6 +42,8 @@ python src/inputweave/main.py
 The environment variable prevents `vgamepad` from starting its own driver installer during package installation. InputWeave checks the driver service and installer hash itself, then starts the visible signed installer through Windows UAC when needed.
 
 ## Use
+
+On a new Windows account, the executable starts with one editable `Default` preset and no saved macros or device assignments. Logs and personal profiles are stored separately and are never bundled in the portable executable.
 
 1. Connect a gamepad by USB or pair it in Windows over Bluetooth. InputWeave scans all SDL joystick devices rather than filtering by connection type or device name.
 2. Select a game profile and output mode. **Direct** leaves the physical controller unchanged. **Virtual PlayStation** applies filters and presents a virtual DS4. **Virtual Xbox 360** translates input for games that require XInput.

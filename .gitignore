@@ -28,5 +28,7 @@ credentials/
 *.sqlite3
 *.db
 *.log
+profiles.json
+profiles.json.bak
 
 resources/ViGEmBus_1.21.442_x64_x86_arm64.exe

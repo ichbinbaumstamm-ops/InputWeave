@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2
+
+- Start with a neutral Default preset on fresh installs.
+- Refresh the clickable controller diagram with family-specific layouts, live highlights, and scrolling to the selected mapping.
+- Enable SDL2 Bluetooth discovery for the original Steam Controller and label Valve hardware when SDL exposes it.
+- Keep input discovery available while ViGEmBus is being installed on first launch.
+
+## 1.0.1
+
+- Add a per-profile DS4 report limiter, custom analog trigger routing, and safer virtual controller cleanup.
+- Improve profile recovery and preserve mappings across output changes.
+
 ## 1.0.0 — 2026-10-21
 
 First stable release of InputWeave.

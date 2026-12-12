@@ -47,6 +47,22 @@ class InputDevice:
         }
 
 
+def steam_controller_model(name: str, guid: str) -> str | None:
+    """Identify physical Valve controller generations from SDL's VID/PID."""
+    if guid[8:12].casefold() == "de28":
+        product = guid[16:20].casefold()
+        if product in ("0111", "0211", "0511", "0611", "4211"):
+            return "2015"
+        if product in ("0213", "0313", "0413", "0513"):
+            return "2026"
+        # A Steam Virtual Gamepad or Steam Deck has a different layout.
+        return None
+    normalized_name = name.casefold()
+    if "steam controller" in normalized_name and "2026" in normalized_name:
+        return "2026"
+    return None
+
+
 def _controller_family(name: str, is_standard: bool, guid: str = "") -> str:
     normalized = name.casefold()
     if any(
@@ -63,7 +79,11 @@ def _controller_family(name: str, is_standard: bool, guid: str = "") -> str:
         return "PlayStation"
     if "nintendo" in normalized or "switch" in normalized or "joy-con" in normalized:
         return "Nintendo"
-    if "xbox" in normalized or "xinput" in normalized or "xbox 360" in normalized:
+    if steam_controller_model(name, guid) is not None or (
+        "steam controller" in normalized and "xbox" not in normalized
+    ):
+        return "Steam Controller"
+    if "xbox" in normalized or "xinput" in normalized:
         return "Xbox"
     # Bluetooth DualShock devices commonly report only "Wireless Controller".
     # SDL's GUID contains the USB vendor ID in bytes 4..5 on Windows; using it
