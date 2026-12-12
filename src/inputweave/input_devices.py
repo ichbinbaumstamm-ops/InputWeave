@@ -30,7 +30,19 @@ class InputDevice:
     hats: int
 
     @property
+    def has_steam_2026_layout(self) -> bool:
+        # A Steam Input proxy can share the physical device name or VID/PID.
+        return (
+            self.kind == "standard"
+            and self.buttons >= 22
+            and steam_controller_model(self.name, self.guid) == "2026"
+        )
+
+    @property
     def mapping_key(self) -> str:
+        model = steam_controller_model(self.name, self.guid)
+        if self.kind == "standard" and model:
+            return f"Steam Controller {model}:standard"
         return (
             self.guid if self.kind == "raw" and self.guid else f"{self.family}:standard"
         )
@@ -145,7 +157,7 @@ def button_controls(
 ) -> list[tuple[str, str, int | None]]:
     """Return stable control IDs, readable labels, and SDL button IDs if mapped."""
     if device.kind == "standard":
-        return [
+        controls = [
             (
                 source_id,
                 control_label(source_id, language, device.family),
@@ -153,6 +165,12 @@ def button_controls(
             )
             for source_id, _label, pygame_button in STANDARD_BUTTONS
         ]
+        if not device.has_steam_2026_layout:
+            return controls
+        return [
+            (source, STEAM_2026_BUTTON_LABELS.get(source, label), button)
+            for source, label, button in controls
+        ] + [(source, label, None) for source, label in STEAM_EXTRA_BUTTONS.items()]
     suggested_mapping = default_raw_mapping(device.buttons, device.hats)
     output_mode = "virtual_ds4" if device.family == "PlayStation" else "xbox"
     controls = []
@@ -207,11 +225,46 @@ RAW_AXIS_CONTROLS = (
     ("left_trigger", "Linker Trigger", 4),
     ("right_trigger", "Rechter Trigger", 5),
 )
+STANDARD_AXIS_CONSTANTS = (
+    "CONTROLLER_AXIS_LEFTX",
+    "CONTROLLER_AXIS_LEFTY",
+    "CONTROLLER_AXIS_RIGHTX",
+    "CONTROLLER_AXIS_RIGHTY",
+    "CONTROLLER_AXIS_TRIGGERLEFT",
+    "CONTROLLER_AXIS_TRIGGERRIGHT",
+)
+STICK_AXIS_CONTROLS = RAW_AXIS_CONTROLS[:4]
+
+# SDL3 3.4.22 Triton raw button indices. Left pad click is already exposed
+# as SDL's standard touchpad button, so only add the right pad and touch sensors.
+STEAM_EXTRA_BUTTONS = {
+    "button_16": "R Pad · Click",
+    "button_18": "R3 · Touch",
+    "button_19": "L3 · Touch",
+    "button_20": "R Grip · Touch",
+    "button_21": "L Grip · Touch",
+}
+STEAM_2026_BUTTON_LABELS = {
+    "misc_1": "Quick Access · …",
+    "paddle_1": "R4",
+    "paddle_2": "L4",
+    "paddle_3": "R5",
+    "paddle_4": "L5",
+    "touchpad": "L Pad · Click",
+    "guide": "Steam",
+    "back": "View",
+    "start": "Menu",
+}
 
 
 def inferred_axis_mapping(device: InputDevice) -> dict[str, int | None]:
+    # Standard SDL slots are semantic, even if raw HID axes are sparse or
+    # follow a different ordering. Trigger normalization stays in SDL.
+    axis_count = (
+        len(STANDARD_AXIS_CONSTANTS) if device.kind == "standard" else device.axes
+    )
     return {
-        control_id: default_index if default_index < device.axes else None
+        control_id: default_index if default_index < axis_count else None
         for control_id, _label, default_index in RAW_AXIS_CONTROLS
     }
 
@@ -220,17 +273,33 @@ def normalized_axis_mapping(value, device: InputDevice) -> dict[str, int | None]
     mapping = inferred_axis_mapping(device)
     if not isinstance(value, dict):
         return mapping
-    for control_id, _label, _default_index in RAW_AXIS_CONTROLS:
+    standard = device.kind == "standard"
+    controls = STICK_AXIS_CONTROLS if standard else RAW_AXIS_CONTROLS
+    for control_id, _label, _default_index in controls:
+        if control_id not in value:
+            continue
         candidate = value.get(control_id)
         if candidate is None:
             mapping[control_id] = None
         elif (
             isinstance(candidate, int)
             and not isinstance(candidate, bool)
-            and 0 <= candidate < device.axes
+            and 0 <= candidate < (len(STICK_AXIS_CONTROLS) if standard else device.axes)
         ):
             mapping[control_id] = candidate
     return mapping
+
+
+def normalized_axis_inversions(value) -> dict[str, bool]:
+    return {
+        f"{source}_inverted": isinstance(value, dict)
+        and value.get(f"{source}_inverted") is True
+        for source, _label, _index in STICK_AXIS_CONTROLS
+    }
+
+
+def axis_configuration(value, device: InputDevice) -> dict[str, int | bool | None]:
+    return normalized_axis_mapping(value, device) | normalized_axis_inversions(value)
 
 
 class ControllerReader:
@@ -251,9 +320,17 @@ class ControllerReader:
         else:
             self.joystick = pygame.joystick.Joystick(device.index)
             self.controller = None
+        if self.controller is not None and device.family == "PlayStation":
+            get_mapping = getattr(self.controller, "get_mapping", None)
+            semantic_buttons = get_mapping() if get_mapping else {}
+        else:
+            semantic_buttons = {}
+        self.ps_share_fallback = "back" not in semantic_buttons
+        self.ps_touchpad_fallback = "touchpad" not in semantic_buttons
         self.trigger_rest: list[float | None] = [None, None]
         self.trigger_samples: list[list[float]] = [[], []]
-        self.axis_mapping = normalized_axis_mapping(axis_mapping, device)
+        self.axis_mapping = axis_configuration(axis_mapping, device)
+        self.has_steam_2026_layout = device.has_steam_2026_layout
         self._last_attachment_check = 0.0
         self._is_attached = True
         raw_source = self.joystick if self.joystick is not None else self.raw_joystick
@@ -261,10 +338,14 @@ class ControllerReader:
             raw_source.get_instance_id() if raw_source is not None else None
         )
 
-    def set_axis_mapping(self, value) -> None:
-        self.axis_mapping = normalized_axis_mapping(value, self.device)
+    def set_axis_mapping(self, value) -> bool:
+        updated = axis_configuration(value, self.device)
+        if updated == self.axis_mapping:
+            return False
+        self.axis_mapping = updated
         self.trigger_rest = [None, None]
         self.trigger_samples = [[], []]
+        return True
 
     def attached(self) -> bool:
         if self.controller is not None:
@@ -327,37 +408,35 @@ class ControllerReader:
         return clamp_unit(value)
 
     def read_analog(self) -> dict[str, float]:
+        def stick(control_id: str, positive_up: bool = False) -> float:
+            index = self.axis_mapping[control_id]
+            if index is None:
+                return 0.0
+            if self.controller is not None:
+                constant = getattr(self.pygame, STANDARD_AXIS_CONSTANTS[index])
+                value = self.controller.get_axis(constant) / 32768.0
+            else:
+                value = self.joystick.get_axis(index)
+            flip = positive_up != self.axis_mapping[f"{control_id}_inverted"]
+            return clamp_signed_unit(-value if flip else value)
+
+        if self.controller is None and self.joystick is None:
+            return dict.fromkeys(("lx", "ly", "rx", "ry", "lt", "rt"), 0.0)
+        sticks = {
+            "lx": stick("left_x"),
+            "ly": stick("left_y", positive_up=True),
+            "rx": stick("right_x"),
+            "ry": stick("right_y", positive_up=True),
+        }
         if self.controller is not None:
             c = self.pygame
             axis = self.controller.get_axis
-            return {
-                "lx": clamp_signed_unit(axis(c.CONTROLLER_AXIS_LEFTX) / 32768.0),
-                "ly": clamp_signed_unit(-axis(c.CONTROLLER_AXIS_LEFTY) / 32768.0),
-                "rx": clamp_signed_unit(axis(c.CONTROLLER_AXIS_RIGHTX) / 32768.0),
-                "ry": clamp_signed_unit(-axis(c.CONTROLLER_AXIS_RIGHTY) / 32768.0),
+            return sticks | {
                 "lt": clamp_unit(axis(c.CONTROLLER_AXIS_TRIGGERLEFT) / 32768.0),
                 "rt": clamp_unit(axis(c.CONTROLLER_AXIS_TRIGGERRIGHT) / 32768.0),
             }
 
-        joystick = self.joystick
-        if joystick is None:
-            return dict.fromkeys(("lx", "ly", "rx", "ry", "lt", "rt"), 0.0)
-
-        def axis_value(control_id: str) -> float:
-            index = self.axis_mapping.get(control_id)
-            return (
-                clamp_signed_unit(joystick.get_axis(index))
-                if index is not None and index < self.device.axes
-                else 0.0
-            )
-
-        # Generic HID devices do not carry a standard axis layout. Use the
-        # common 0/1 left stick, 2/3 right stick and 4/5 trigger convention.
-        return {
-            "lx": axis_value("left_x"),
-            "ly": -axis_value("left_y"),
-            "rx": axis_value("right_x"),
-            "ry": -axis_value("right_y"),
+        return sticks | {
             "lt": self._raw_trigger(0),
             "rt": self._raw_trigger(1),
         }
@@ -380,13 +459,29 @@ class ControllerReader:
                     f"button_{index}": bool(self.raw_joystick.get_button(index))
                     for index in range(self.device.buttons)
                 }
+                if self.has_steam_2026_layout:
+                    # Preserve SDL's semantic controls and expose only raw
+                    # inputs SDL2's game-controller API cannot represent.
+                    # The pinned driver's BACK event is Menu and START is View.
+                    pressed["back"], pressed["start"] = (
+                        pressed["start"],
+                        pressed["back"],
+                    )
+                    return pressed | {
+                        source: raw_pressed[source] for source in STEAM_EXTRA_BUTTONS
+                    }
                 if self.device.family == "PlayStation":
                     # The standardized Share and Touchpad controls already
                     # consume these raw HID bits below. Do not also expose the
                     # same physical presses as button_4/button_15; doing so
                     # lets a single click emit the same virtual button twice.
-                    share_pressed = raw_pressed.pop("button_4", False)
-                    touchpad_pressed = raw_pressed.pop("button_15", False)
+                    share_pressed = (
+                        raw_pressed.pop("button_4", False) and self.ps_share_fallback
+                    )
+                    touchpad_pressed = (
+                        raw_pressed.pop("button_15", False)
+                        and self.ps_touchpad_fallback
+                    )
                 else:
                     share_pressed = False
                     touchpad_pressed = False

@@ -4,7 +4,8 @@
 
 - Start with a neutral Default preset on fresh installs.
 - Refresh the clickable controller diagram with family-specific layouts, live highlights, and scrolling to the selected mapping.
-- Enable SDL2 Bluetooth discovery for the original Steam Controller and label Valve hardware when SDL exposes it.
+- Bundle SDL3 for native Steam Controller input, including a Bluetooth controller layout for the 2026 model.
+- Allow stick axes to be swapped, inverted, disabled, or reset per controller type and profile.
 - Keep input discovery available while ViGEmBus is being installed on first launch.
 
 ## 1.0.1

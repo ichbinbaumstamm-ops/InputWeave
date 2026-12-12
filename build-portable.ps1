@@ -80,6 +80,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned app dependencies.
 & $VenvPython -m pip install -r (Join-Path $ProjectRoot 'requirements-build.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Could not install the build dependency.' }
 
+& (Join-Path $ProjectRoot 'scripts\prepare-sdl.ps1') -Python $VenvPython
+$PygameDirectory = Join-Path $ProjectRoot '.venv\Lib\site-packages\pygame'
+
 # Never replace the local test EXE with source that fails its non-UI regression
 # suite.  This covers profile persistence and mapping-dialog construction guards.
 $PreviousPythonPath = $env:PYTHONPATH
@@ -119,6 +122,8 @@ New-Item -ItemType Directory -Path $BuildRoot | Out-Null
     --add-data "$(Join-Path $Resources 'HidHide_1.5.230_x64.exe');resources" `
     --add-data "$(Join-Path $Resources 'HidHide-LICENSE.txt');resources" `
     --add-data "$(Join-Path $Resources 'vgamepad-LICENSE.txt');resources" `
+    --add-data "$(Join-Path $PygameDirectory 'SDL3-LICENSE.txt');resources" `
+    --add-data "$(Join-Path $PygameDirectory 'sdl2-compat-LICENSE.txt');resources" `
     --add-data "$(Join-Path $Resources 'inputweave.ico');resources" `
     --add-data "$(Join-Path $Resources 'inputweave-logo.png');resources" `
     --collect-submodules vgamepad.win `

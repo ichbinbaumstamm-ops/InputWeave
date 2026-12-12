@@ -85,11 +85,12 @@ class FakeControllerApi:
 
 
 class FakeController:
-    def __init__(self, axis_values=None):
+    def __init__(self, axis_values=None, pressed_buttons=()):
         self.axis_values = axis_values or {}
+        self.pressed_buttons = set(pressed_buttons)
 
-    def get_button(self, _index):
-        return False
+    def get_button(self, index):
+        return index in self.pressed_buttons
 
     def get_axis(self, index):
         return self.axis_values.get(index, 0)
@@ -112,6 +113,102 @@ class FakePygame:
 
 
 class InputDiscoveryTests(unittest.TestCase):
+    def test_sdl_touchpad_mapping_takes_priority_over_unrelated_raw_buttons(self):
+        stick = FakeJoystick("PS4 Controller", "", buttons=21, pressed_buttons={4, 15})
+        pygame = FakePygame([stick])
+        controller = FakeController(pressed_buttons={"CONTROLLER_BUTTON_A"})
+        controller.get_mapping = lambda: {"back": "b6", "touchpad": "b11"}
+        controller_api = FakeControllerApi([0], controller)
+        device = discover_devices(pygame, controller_api)[0]
+        pressed = ControllerReader(pygame, controller_api, device).read_buttons()
+        self.assertTrue(pressed["south"])
+        self.assertFalse(pressed["touchpad"])
+        self.assertFalse(pressed["back"])
+
+    def test_native_steam_controller_exposes_each_extra_button_once(self):
+        stick = FakeJoystick(
+            "Steam Controller",
+            "05000000de2800000313000000010000",
+            buttons=22,
+            pressed_buttons={16, 17, 18, 19, 20, 21},
+        )
+        pygame = FakePygame([stick])
+        controller_api = FakeControllerApi(
+            [0],
+            FakeController(
+                pressed_buttons={20, 16, 17, 18, 19, "CONTROLLER_BUTTON_START"},
+            ),
+        )
+        device = discover_devices(pygame, controller_api)[0]
+        reader = ControllerReader(pygame, controller_api, device)
+        labels = {source: label for source, label, _ in button_controls(device)}
+        pressed = {source for source, state in reader.read_buttons().items() if state}
+
+        self.assertEqual(labels["touchpad"], "L Pad · Click")
+        self.assertEqual(labels["button_16"], "R Pad · Click")
+        self.assertEqual(
+            [labels[f"paddle_{n}"] for n in range(1, 5)], ["R4", "L4", "R5", "L5"]
+        )
+        self.assertEqual(
+            pressed,
+            {
+                "back",
+                "touchpad",
+                "paddle_1",
+                "paddle_2",
+                "paddle_3",
+                "paddle_4",
+                "button_16",
+                "button_18",
+                "button_19",
+                "button_20",
+                "button_21",
+            },
+        )
+        self.assertTrue(pressed <= labels.keys())
+
+    def test_standard_axis_mapping_can_swap_invert_and_disable_axes(self):
+        stick = FakeJoystick("Xbox Controller", "")
+        pygame = FakePygame([stick])
+        controller_api = FakeControllerApi(
+            [0],
+            FakeController(
+                {
+                    "CONTROLLER_AXIS_LEFTX": 16384,
+                    "CONTROLLER_AXIS_LEFTY": 8192,
+                    "CONTROLLER_AXIS_RIGHTX": -16384,
+                    "CONTROLLER_AXIS_RIGHTY": 32767,
+                    "CONTROLLER_AXIS_TRIGGERLEFT": 16384,
+                }
+            ),
+        )
+        device = discover_devices(pygame, controller_api)[0]
+        mapping = {
+            "left_x": 2,
+            "left_x_inverted": True,
+            "left_y": None,
+            "right_x": 1,
+            "right_y": 0,
+            "right_y_inverted": True,
+        }
+        reader = ControllerReader(pygame, controller_api, device)
+
+        self.assertTrue(reader.set_axis_mapping(mapping))
+        self.assertFalse(reader.set_axis_mapping(mapping))
+        self.assertEqual(
+            reader.read_analog(),
+            {
+                "lx": 0.5,
+                "ly": 0.0,
+                "rx": 0.25,
+                "ry": 0.5,
+                "lt": 0.5,
+                "rt": 0.0,
+            },
+        )
+        self.assertTrue(reader.set_axis_mapping(None))
+        self.assertEqual(reader.read_analog()["ly"], -0.25)
+
     def test_steam_controller_bluetooth_guid_distinguishes_hardware_and_virtual_pad(
         self,
     ):

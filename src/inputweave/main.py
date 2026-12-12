@@ -55,10 +55,11 @@ from inputweave.hidhide import (
 )
 from inputweave.input_devices import (
     RAW_AXIS_CONTROLS,
+    STICK_AXIS_CONTROLS,
     InputDevice,
+    axis_configuration,
     button_controls,
     inferred_button_mapping,
-    normalized_axis_mapping,
     steam_controller_model,
 )
 from inputweave.localization import (
@@ -1522,16 +1523,14 @@ class InputWeaveApp:
 
     def current_axis_mapping(
         self, device: dict[str, object] | None = None
-    ) -> dict[str, int | None]:
+    ) -> dict[str, int | bool | None]:
         device = device or self.selected_device()
-        if not device or device.get("kind") != "raw":
+        if not device:
             return {}
         descriptor = self.device_from_payload(device)
         profile = self.profiles[self.active_profile_name]
-        stored = profile.get("device_axis_mappings", {}).get(
-            str(device.get("mapping_key", "")), {}
-        )
-        return normalized_axis_mapping(stored, descriptor)
+        stored = profile.get("device_axis_mappings", {}).get(descriptor.mapping_key, {})
+        return axis_configuration(stored, descriptor)
 
     def current_trigger_mapping(self) -> dict[str, str]:
         """Return the active profile's analog L2/R2 routing."""
@@ -2514,9 +2513,12 @@ class InputWeaveApp:
         selectors: dict[str, ttk.Combobox] = {}
         trigger_selectors: dict[str, ttk.Combobox] = {}
         axis_selectors: dict[str, ttk.Combobox] = {}
+        axis_invert_vars: dict[str, tk.BooleanVar] = {}
+        descriptor = self.device_from_payload(device) if device else None
         is_raw_device = device is not None and device["kind"] == "raw"
         device_key = str(device.get("mapping_key", "")) if is_raw_device else None
-        axis_mapping = self.current_axis_mapping(device) if is_raw_device else {}
+        axis_device_key = descriptor.mapping_key if descriptor else None
+        axis_mapping = self.current_axis_mapping(device)
         trigger_mapping = self.current_trigger_mapping()
         save_feedback_var = tk.StringVar(value="")
         self._track_textvar(save_feedback_var)
@@ -2545,10 +2547,17 @@ class InputWeaveApp:
                     return False
                 updated[source_id] = target_id
 
-            updated_axes = {
-                axis_id: None if selector.current() <= 0 else selector.current() - 1
-                for axis_id, selector in axis_selectors.items()
-            }
+            updated_axes = (
+                axis_mapping
+                | {
+                    axis_id: None if selector.current() <= 0 else selector.current() - 1
+                    for axis_id, selector in axis_selectors.items()
+                }
+                | {
+                    axis_id: variable.get()
+                    for axis_id, variable in axis_invert_vars.items()
+                }
+            )
             updated_triggers = normalized_trigger_mapping(trigger_mapping)
             for source_id, selector in trigger_selectors.items():
                 selected_index = selector.current()
@@ -2578,6 +2587,7 @@ class InputWeaveApp:
                 updated,
                 defaults,
                 device_key=device_key,
+                axis_device_key=axis_device_key,
                 axis_mapping=updated_axes,
                 trigger_mapping=updated_triggers,
             )
@@ -2591,15 +2601,16 @@ class InputWeaveApp:
                     written_mapping = written_profile.get("device_mappings", {}).get(
                         device_key or "", {}
                     )
+                else:
+                    written_mapping = written_profile.get("buttons", {})
+                if axis_device_key is not None:
                     written_axes = written_profile.get("device_axis_mappings", {}).get(
-                        device_key, {}
+                        axis_device_key, {}
                     )
                     if written_axes != updated_axes:
                         raise ValueError(
                             "The stored axis mapping differs from the selected mapping"
                         )
-                else:
-                    written_mapping = written_profile.get("buttons", {})
                 if normalized_mapping(written_mapping, defaults) != updated:
                     raise ValueError(
                         "The stored mapping differs from the selected mapping"
@@ -2765,6 +2776,12 @@ class InputWeaveApp:
             if device and family == "Steam Controller" and not is_raw_device
             else None
         )
+        if (
+            steam_model == "2026"
+            and descriptor
+            and not descriptor.has_steam_2026_layout
+        ):
+            steam_model = None
         diagram = diagram_controls(family, steam_model, is_raw_device, source_labels)
 
         def draw_controller() -> None:
@@ -2841,6 +2858,8 @@ class InputWeaveApp:
             for axis_id, selector in axis_selectors.items():
                 axis_index = axis_mapping.get(axis_id)
                 selector.current(0 if axis_index is None else int(axis_index) + 1)
+            for axis_id, variable in axis_invert_vars.items():
+                variable.set(bool(axis_mapping.get(axis_id, False)))
             for source_id, selector in trigger_selectors.items():
                 target_id = trigger_mapping.get(source_id, "unmapped")
                 try:
@@ -3085,23 +3104,40 @@ class InputWeaveApp:
         dialog.protocol("WM_DELETE_WINDOW", close_mapping_dialog)
         dialog.bind("<<MacrosChanged>>", lambda _event: refresh_macro_markers())
 
-        if device is not None and device["kind"] == "raw":
-            descriptor = self.device_from_payload(device)
+        if descriptor is not None:
             axis_frame = ttk.LabelFrame(
-                frame, text="Analoge Achsen · nur dieses Gerät", padding=10
+                content, text=self.t("Analoge Achsen · nur dieses Gerät"), padding=10
             )
-            axis_frame.pack(fill="x", pady=(10, 0))
-            available_axes = [self.t("Nicht zugeordnet")] + [
-                self.tf("Achse {index}", index=str(index))
-                for index in range(descriptor.axes)
-            ]
-            for axis_row, (axis_id, _axis_source_label, _default_index) in enumerate(
-                RAW_AXIS_CONTROLS
+            axis_frame.grid(
+                row=trigger_heading_row + 4,
+                column=0,
+                columnspan=3,
+                sticky="ew",
+                pady=(10, 0),
+            )
+            axis_controls = RAW_AXIS_CONTROLS if is_raw_device else STICK_AXIS_CONTROLS
+            source_axes = (
+                [
+                    self.tf("Achse {index}", index=str(index))
+                    for index in range(descriptor.axes)
+                ]
+                if is_raw_device
+                else [
+                    axis_label(axis_id, self.language)
+                    for axis_id, _, _ in STICK_AXIS_CONTROLS
+                ]
+            )
+            available_axes = [self.t("Nicht zugeordnet"), *source_axes]
+
+            def save_axis_change() -> None:
+                if not save_mapping(close_after_save=False):
+                    restore_mapping_controls()
+
+            for row, (axis_id, _axis_source_label, _default_index) in enumerate(
+                axis_controls
             ):
-                row = axis_row // 2
-                column = (axis_row % 2) * 2
                 ttk.Label(axis_frame, text=axis_label(axis_id, self.language)).grid(
-                    row=row, column=column, sticky="w", padx=(4, 8), pady=3
+                    row=row, column=0, sticky="w", padx=(4, 8), pady=3
                 )
                 selector = ttk.Combobox(
                     axis_frame,
@@ -3112,17 +3148,43 @@ class InputWeaveApp:
                 )
                 selected_axis = axis_mapping.get(axis_id)
                 selector.current(0 if selected_axis is None else int(selected_axis) + 1)
-                selector.grid(row=row, column=column + 1, sticky="ew", pady=3)
+                selector.grid(row=row, column=1, sticky="ew", pady=3)
                 axis_selectors[axis_id] = selector
                 selector.bind(
                     "<<ComboboxSelected>>",
-                    lambda _event: (
-                        save_mapping(close_after_save=False)
-                        or restore_mapping_controls()
-                    ),
+                    lambda _event: save_axis_change(),
                 )
+                if axis_id.endswith(("_x", "_y")):
+                    invert_key = f"{axis_id}_inverted"
+                    invert = tk.BooleanVar(value=bool(axis_mapping[invert_key]))
+                    axis_invert_vars[invert_key] = invert
+                    ttk.Checkbutton(
+                        axis_frame,
+                        text=self.t("Invertieren"),
+                        variable=invert,
+                        command=save_axis_change,
+                    ).grid(row=row, column=2, sticky="w", padx=(8, 0))
+
+            def reset_axes() -> None:
+                defaults = axis_configuration(None, descriptor)
+                for axis_id, selector in axis_selectors.items():
+                    index = defaults[axis_id]
+                    selector.current(0 if index is None else index + 1)
+                for variable in axis_invert_vars.values():
+                    variable.set(False)
+                save_axis_change()
+
+            ttk.Button(
+                axis_frame, text=self.t("Standardachsen"), command=reset_axes
+            ).grid(row=len(axis_controls), column=1, sticky="w", pady=(6, 0))
             axis_frame.columnconfigure(1, weight=1)
-            axis_frame.columnconfigure(3, weight=1)
+            ttk.Button(
+                controller_title_row,
+                text=self.t("Stickachsen"),
+                command=lambda: canvas.yview_moveto(
+                    axis_frame.winfo_y() / max(1, content.winfo_height())
+                ),
+            ).pack(side="right", padx=(8, 0))
 
         footer = ttk.Frame(frame)
         footer.pack(fill="x", pady=(12, 0))

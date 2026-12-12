@@ -251,7 +251,8 @@ def updated_mapping_profile(
     defaults: Mapping[str, str],
     *,
     device_key: str | None = None,
-    axis_mapping: Mapping[str, int | None] | None = None,
+    axis_device_key: str | None = None,
+    axis_mapping: Mapping[str, int | bool | None] | None = None,
     trigger_mapping: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return a new profile with a validated mapping, leaving ``profile`` intact."""
@@ -261,12 +262,13 @@ def updated_mapping_profile(
         updated_profile["triggers"] = normalized_trigger_mapping(dict(trigger_mapping))
     if device_key is None:
         updated_profile["buttons"] = validated_mapping
-        return updated_profile
-
-    device_mappings = dict(updated_profile.get("device_mappings", {}))
-    device_mappings[device_key] = validated_mapping
-    updated_profile["device_mappings"] = device_mappings
-    device_axis_mappings = dict(updated_profile.get("device_axis_mappings", {}))
-    device_axis_mappings[device_key] = dict(axis_mapping or {})
-    updated_profile["device_axis_mappings"] = device_axis_mappings
+    else:
+        device_mappings = dict(updated_profile.get("device_mappings", {}))
+        device_mappings[device_key] = validated_mapping
+        updated_profile["device_mappings"] = device_mappings
+    axis_key = axis_device_key or device_key
+    if axis_key is not None and axis_mapping is not None:
+        device_axis_mappings = dict(updated_profile.get("device_axis_mappings", {}))
+        device_axis_mappings[axis_key] = dict(axis_mapping)
+        updated_profile["device_axis_mappings"] = device_axis_mappings
     return updated_profile

@@ -105,7 +105,20 @@ def diagram_controls(
         positions["paddle_2"] = Control(147, 153, "L GRIP", "pill")
     elif steam_2026:
         positions["left_stick"] = Control(241, 96, "L3", "stick")
-        positions["touchpad"] = Control(379, 135, "TOUCH", "pad")
+        positions.update(
+            {
+                "touchpad": Control(241, 135, "L PAD", "pad"),
+                "button_16": Control(379, 135, "R PAD", "pad"),
+                "back": Control(259, 65, "VIEW", "pill"),
+                "start": Control(361, 65, "MENU", "pill"),
+                "guide": Control(310, 65, "STEAM", "pill"),
+                "misc_1": Control(310, 97, "…", "pill"),
+                "paddle_1": Control(481, 139, "R4", "pill"),
+                "paddle_2": Control(139, 139, "L4", "pill"),
+                "paddle_3": Control(481, 162, "R5", "pill"),
+                "paddle_4": Control(139, 162, "L5", "pill"),
+            }
+        )
 
     raw_ids = (
         "south",
@@ -123,6 +136,10 @@ def diagram_controls(
     extra_labels = {
         "touchpad": "TOUCH",
         "misc_1": "＋",
+        "button_18": "R3 T",
+        "button_19": "L3 T",
+        "button_20": "RG T",
+        "button_21": "LG T",
         **{f"paddle_{number}": f"P{number}" for number in range(1, 5)},
     }
     controls = {}
@@ -131,13 +148,14 @@ def diagram_controls(
         if steam_2015 and source in ("touchpad", "misc_1", "paddle_3", "paddle_4"):
             continue
         control = positions.get(source)
-        if source.startswith("button_"):
+        if control is None and source.startswith("button_"):
             index = int(source.removeprefix("button_"))
             if raw and index < len(raw_ids):
                 button = positions[raw_ids[index]]
                 control = Control(button.x, button.y, f"B{index}", button.shape)
             else:
-                extra_labels[source] = f"B{index}"
+                if not steam_2026 or source not in extra_labels:
+                    extra_labels[source] = f"B{index}"
         if raw and source.startswith("hat_0_"):
             control = positions.get("dpad_" + source.removeprefix("hat_0_"))
         if control is None and source in extra_labels and extra < 10:
@@ -180,10 +198,6 @@ def draw_diagram(
         )
         canvas.create_oval(
             *point(406, 51), *point(470, 115), fill="#1a2435", outline="#516680"
-        )
-    elif steam_model == "2026":
-        canvas.create_rectangle(
-            *point(207, 120), *point(275, 150), fill="#1a2435", outline="#516680"
         )
     sizes = {
         "button": (11, 11),

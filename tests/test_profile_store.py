@@ -30,6 +30,29 @@ def rocket_league_store() -> dict:
 
 
 class ProfileStoreTests(unittest.TestCase):
+    def test_standard_device_axes_survive_save_without_moving_button_mapping(self):
+        with TemporaryDirectory() as temporary_directory:
+            profile_file = Path(temporary_directory) / "profiles.json"
+            store = default_profile_store()
+            name = store["active_profile"]
+            original = store["profiles"][name]
+            device_key = "Steam Controller 2026:standard"
+            axes = {"left_x": 2, "left_y": None, "left_x_inverted": True}
+            store["profiles"][name] = updated_mapping_profile(
+                original,
+                {"button_16": "a"},
+                DEFAULT_BUTTON_MAPPING,
+                axis_device_key=device_key,
+                axis_mapping=axes,
+            )
+            write_profile_store(profile_file, store)
+            loaded = load_profile_store(profile_file, LOGGER)["profiles"][name]
+
+        self.assertEqual(loaded["device_axis_mappings"][device_key], axes)
+        self.assertEqual(loaded["device_mappings"], {})
+        self.assertEqual(loaded["buttons"]["button_16"], "a")
+        self.assertEqual(original["device_axis_mappings"], {})
+
     def test_fresh_install_has_only_default_mappings_and_no_custom_data(self):
         with TemporaryDirectory() as temporary_directory:
             profile_file = Path(temporary_directory) / "profiles.json"

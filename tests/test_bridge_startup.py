@@ -18,6 +18,7 @@ class BridgeStartupTests(unittest.TestCase):
         pygame = ModuleType("pygame")
         pygame.init = pygame.quit = lambda: None
         pygame.version = SimpleNamespace(ver="test")
+        pygame.get_sdl_version = lambda: (2, 32, 72)
         pygame.joystick = SimpleNamespace(init=lambda: None)
         pygame.event = SimpleNamespace(pump=lambda: None)
         pygame._sdl2 = ModuleType("pygame._sdl2")

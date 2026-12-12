@@ -59,7 +59,7 @@ class BridgeWorker(threading.Thread):
         self.events.put((kind, payload))
 
     def run(self) -> None:
-        # SDL2 defaults to leaving its Bluetooth Steam Controller driver off.
+        # SDL defaults to leaving its Bluetooth Steam Controller driver off.
         os.environ.setdefault("SDL_JOYSTICK_HIDAPI_STEAM", "1")
         try:
             import pygame
@@ -77,8 +77,9 @@ class BridgeWorker(threading.Thread):
         pygame.joystick.init()
         controller_api.init()
         LOGGER.info(
-            "SDL initialized; pygame=%s; controllers=%d",
+            "SDL initialized; pygame=%s; SDL API=%s; controllers=%d",
             pygame.version.ver,
+            pygame.get_sdl_version(),
             controller_api.get_count(),
         )
         self.post("status", "Bereit – Gamepad verbinden und Eingabegerät auswählen.")
@@ -90,6 +91,7 @@ class BridgeWorker(threading.Thread):
         output_button_targets = {}
         ds4_trigger_buttons = {}
         button_mapping = DEFAULT_BUTTON_MAPPING.copy()
+        source_names: dict[str, str] = {}
         trigger_mapping = normalized_trigger_mapping({})
         profile_settings = normalized_settings({}, active_profile)
         macro_definitions = []
@@ -237,8 +239,14 @@ class BridgeWorker(threading.Thread):
                         payload.get("settings"), active_profile
                     )
                     macro_definitions = normalized_macros(payload.get("macros", []))
-                    if active:
-                        active.set_axis_mapping(payload.get("axis_mapping"))
+                    if active and active.set_axis_mapping(payload.get("axis_mapping")):
+                        stick_centers = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
+                        calibration_samples = {"left": [], "right": []}
+                        calibration_until = (
+                            time.monotonic() + 1.0
+                            if profile_settings["drift_compensation"]
+                            else 0.0
+                        )
                     LOGGER.info(
                         "Active profile changed to %s; mapping=%s; trigger_mapping=%s; settings=%s; enabled_macros=%d",
                         active_profile,
@@ -392,6 +400,10 @@ class BridgeWorker(threading.Thread):
                         active = ControllerReader(
                             pygame, controller_api, device, payload.get("axis_mapping")
                         )
+                        source_names = {
+                            source_id: source_name
+                            for source_id, source_name, _ in button_controls(device)
+                        }
                         sdl_mapping = (
                             active.controller.get_mapping()
                             if active.controller is not None
@@ -596,7 +608,6 @@ class BridgeWorker(threading.Thread):
                         calibration_until = 0.0
                         self.post("status", "Driftkalibrierung abgeschlossen.")
 
-                    source_buttons = button_controls(active.device)
                     pressed_sources = active.read_buttons()
                     # L2/R2 are analog axes.  Publish a pressed state for the
                     # mapping illustration without adding them to button or
@@ -620,10 +631,6 @@ class BridgeWorker(threading.Thread):
                         macro["trigger"]: macro
                         for macro in macro_definitions
                         if macro["enabled"]
-                    }
-                    source_names = {
-                        source_id: source_name
-                        for source_id, source_name, _ in source_buttons
                     }
                     monitored_ids = list(source_names)
                     for source_id in (*button_mapping, *macros_by_trigger):
