@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Callable
@@ -25,6 +28,107 @@ HIDHIDE_RELEASE_URL = "https://github.com/nefarius/HidHide/releases/tag/v1.5.230
 HIDHIDE_CLI_RELATIVE_PATH = (
     Path("Nefarius Software Solutions") / "HidHide" / "HidHideCLI.exe"
 )
+VALVE_DEVICE_ID = re.compile(
+    r"(?:VID_28DE&PID_|VID&(?:[0-9A-F]{4})?28DE_PID&)([0-9A-F]{4})(?![0-9A-F])",
+    re.IGNORECASE,
+)
+STEAM_PRODUCTS = {
+    "1101": "2015", "1102": "2015", "1105": "2015", "1106": "2015", "1142": "2015",
+    "1302": "2026", "1303": "2026", "1304": "2026", "1305": "2026",
+}
+
+
+@dataclass(frozen=True)
+class SteamDevice:
+    name: str
+    model: str
+    product: str
+    usage: str
+    present: bool
+    gaming: bool
+    hidden: bool
+
+
+@dataclass(frozen=True)
+class HidHideStatus:
+    cloak_enabled: bool
+    inverse_mode: bool
+    steam_allowed: bool
+    steam_devices: tuple[SteamDevice, ...]
+
+
+def _read_cli(cli: Path, *commands: str) -> str:
+    result = subprocess.run(
+        [str(cli), *commands],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode or result.stderr.strip():
+        raise OSError("HidHide CLI could not complete its query")
+    return result.stdout
+
+
+def inspect_configuration(cli: Path) -> HidHideStatus:
+    """Read the exact device rows shown by the HidHide Configuration Client."""
+    output = _read_cli(
+        cli, "--cloak-state", "--inv-state", "--dev-list", "--app-list", "--dev-all"
+    )
+    lines = output.splitlines()
+    if (
+        len(lines) < 3
+        or lines[0] not in ("--cloak-on", "--cloak-off")
+        or lines[1] not in ("--inv-on", "--inv-off")
+    ):
+        raise ValueError("Unexpected HidHide CLI response")
+    hidden_paths = set()
+    steam_allowed = False
+    for index, line in enumerate(lines[2:], start=2):
+        if line.lstrip().startswith("["):
+            containers = json.loads("\n".join(lines[index:]))
+            break
+        if match := re.fullmatch(r'--dev-hide "(.+)"', line):
+            hidden_paths.add(match[1].casefold())
+        elif match := re.fullmatch(r'--app-reg "(.+)"', line):
+            executable = match[1].replace("/", "\\").rsplit("\\", 1)[-1]
+            steam_allowed |= executable.casefold() == "steam.exe"
+        elif line.strip():
+            raise ValueError("Unexpected HidHide configuration entry")
+    else:
+        raise ValueError("Missing HidHide device inventory")
+
+    steam_devices = []
+    if not isinstance(containers, list):
+        raise ValueError("Unexpected HidHide device inventory")
+    for container in containers:
+        for device in container["devices"]:
+            path = device["deviceInstancePath"]
+            parent = device.get("baseContainerDeviceInstancePath", "")
+            hardware_id = VALVE_DEVICE_ID.search(path) or VALVE_DEVICE_ID.search(parent)
+            if hardware_id is None:
+                continue
+            product = hardware_id[1].upper()
+            if product in STEAM_PRODUCTS:
+                steam_devices.append(
+                    SteamDevice(
+                        name=container["friendlyName"],
+                        model=STEAM_PRODUCTS[product],
+                        product=product,
+                        usage=device.get("usage", ""),
+                        present=device["present"],
+                        gaming=device["gamingDevice"],
+                        hidden=any(value.casefold() in hidden_paths for value in (path, parent)),
+                    )
+                )
+    return HidHideStatus(
+        cloak_enabled=lines[0] == "--cloak-on",
+        inverse_mode=lines[1] == "--inv-on",
+        steam_allowed=steam_allowed,
+        steam_devices=tuple(steam_devices),
+    )
 
 
 def service_state() -> str:
@@ -135,13 +239,14 @@ def register_application(
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if state_result.returncode != 0:
+        inverse_state = state_result.stdout.strip().casefold()
+        if state_result.returncode != 0 or state_result.stderr.strip() or inverse_state not in ("--inv-on", "--inv-off"):
             LOGGER.warning(
                 "HidHide inverse mode could not be checked: %s",
                 (state_result.stderr or state_result.stdout).strip(),
             )
             return False, "cli_failed"
-        if "--inv-on" in state_result.stdout.casefold():
+        if inverse_state == "--inv-on":
             LOGGER.warning(
                 "HidHide inverse mode is enabled; leaving the user's global setting unchanged"
             )
@@ -159,7 +264,7 @@ def register_application(
         LOGGER.exception("Could not register InputWeave with HidHide")
         return False, "cli_failed"
 
-    if result.returncode != 0:
+    if result.returncode != 0 or result.stderr.strip():
         LOGGER.warning(
             "HidHide registration failed with exit code %s: %s",
             result.returncode,

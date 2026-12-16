@@ -40,7 +40,9 @@ from inputweave.controls import (
 from inputweave.hidhide import (
     HIDHIDE_INSTALLER_NAME,
     HIDHIDE_VERSION,
+    HidHideStatus,
     configure_current_application,
+    inspect_configuration,
 )
 from inputweave.hidhide import (
     find_cli as find_hidhide_cli,
@@ -783,7 +785,58 @@ class InputWeaveApp:
         self.refresh_dependency_status(auto_setup_missing_dependencies=True)
 
     def repair(self) -> None:
-        self.refresh_dependency_status(auto_setup_missing_dependencies=True)
+        self.refresh_dependency_status(
+            auto_setup_missing_dependencies=True, diagnose_hidhide=True
+        )
+
+    def show_hidhide_diagnosis(
+        self, service: str, registered: bool | None, diagnosis: HidHideStatus | None
+    ) -> None:
+        title = self.t("HidHide-Diagnose")
+        if diagnosis is None:
+            if service == "missing":
+                detail = "HidHide fehlt. Schließe die Installation ab und prüfe erneut."
+            elif service == "installed":
+                detail = "HidHide antwortet noch nicht. Starte Windows neu und prüfe erneut."
+            else:
+                detail = "HidHide konnte nicht gelesen werden. Schließe den HidHide Configuration Client und klicke erneut auf „Reparieren“."
+            messagebox.showwarning(title, self.t(detail), parent=self.root)
+            return
+
+        direct = self.current_settings()["output_mode"] == "direct"
+        details = [
+            self.tf("Geräteausblendung: {state}", state=self.t("Aktiv" if diagnosis.cloak_enabled else "Inaktiv")),
+            self.tf("Invertierte Freigabeliste: {state}", state=self.t("Aktiv" if diagnosis.inverse_mode else "Inaktiv")),
+            self.tf("InputWeave-Freigabe: {state}", state=self.t(
+                "Ungeprüft" if registered is None else "Aktiv" if registered else "Inaktiv"
+            )),
+        ]
+        if diagnosis.inverse_mode:
+            details.append(self.t("Für virtuelle Ausgabe: In HidHide unter „Applications“ die Option „Inverse application cloak“ ausschalten."))
+        elif diagnosis.steam_allowed:
+            details.append(self.t("Steam ist freigegeben und kann ausgeblendete Geräte weiterhin sehen. Prüfe den steam.exe-Eintrag unter „Applications“, wenn Steam den Controller doppelt anzeigt."))
+
+        connected = [device for device in diagnosis.steam_devices if device.present]
+        candidates = sorted(connected, key=lambda device: not device.gaming)
+        if candidates:
+            details.extend(("", self.t("Physischer Steam Controller in HidHide unter „Devices“")))
+            for device in candidates[:4]:
+                row_name = " · ".join(filter(None, (device.name, device.usage)))
+                marked = self.t("Ausgewählt" if device.hidden else "Nicht ausgewählt")
+                details.append(f"• {row_name} (Steam {device.model}, 28DE:{device.product}) · {marked}")
+            if len(candidates) > 1:
+                details.append(self.t("Mehrere Einträge passen. Schalte den Steam Controller kurz aus und wieder ein. Achte darauf, welche Zeile verschwindet und wieder erscheint."))
+            if any(not device.gaming for device in candidates):
+                details.append(self.t("Deaktiviere „Gaming devices only“, um die zusätzlichen HID-Zeilen zu sehen."))
+        else:
+            details.extend(("", self.t("Kein eindeutig identifizierbarer Steam Controller. Schalte in HidHide „Gaming devices only“ aus und beobachte, welche Zeile beim Trennen und Wiederverbinden erscheint.")))
+        if direct:
+            details.append(self.t("Das aktuelle Profil nutzt den Direktmodus. Dafür muss der physische Controller für das Spiel sichtbar sein."))
+        elif not diagnosis.cloak_enabled or not candidates or any(not device.hidden for device in candidates):
+            details.append(self.t("Stoppe die virtuelle Ausgabe. Wähle in HidHide nur den identifizierten physischen Controller, aktiviere „Enable device hiding“, verbinde ihn neu und starte das Spiel erneut."))
+        else:
+            details.append(self.t("Die angezeigten Zeilen stehen auf der Ausblendliste. Verbinde den Controller nach einer Änderung erneut und starte das Spiel neu."))
+        messagebox.showinfo(title, "\n".join(details), parent=self.root)
 
     def show_hidhide_help(self) -> None:
         if messagebox.askyesno(
@@ -1100,7 +1153,8 @@ class InputWeaveApp:
         self.commands.put(("refresh", None))
 
     def refresh_dependency_status(
-        self, auto_setup_missing_dependencies: bool = False, *, vigem_only: bool = False
+        self, auto_setup_missing_dependencies: bool = False, *,
+        vigem_only: bool = False, diagnose_hidhide: bool = False,
     ) -> None:
         if self.dependency_check_running:
             return
@@ -1127,7 +1181,7 @@ class InputWeaveApp:
                             self._install_missing_vigem,
                         )
                 if not self.shutdown.is_set():
-                    self._report_dependencies()
+                    self._report_dependencies(diagnose_hidhide)
             except Exception:
                 LOGGER.exception("Dependency check failed")
                 self.events.put(("hidhide_setup", "Abhängigkeiten konnten nicht geprüft werden. Details stehen im Log."))
@@ -1136,7 +1190,7 @@ class InputWeaveApp:
 
         threading.Thread(target=check, name="DependencyCheck", daemon=True).start()
 
-    def _report_dependencies(self) -> None:
+    def _report_dependencies(self, diagnose_hidhide: bool = False) -> None:
         report = dependency_report()
         hidhide = report["HidHide"]
         if hidhide["state"] in ("running", "installed"):
@@ -1157,6 +1211,18 @@ class InputWeaveApp:
                 hidhide["registration_state"] = "cli_missing"
         self.hidhide_registration_result = None
         self.events.put(("dependencies", report))
+        if diagnose_hidhide:
+            diagnosis = None
+            cli = find_hidhide_cli() if hidhide["ok"] else None
+            if cli is not None:
+                try:
+                    diagnosis = inspect_configuration(cli)
+                except (OSError, ValueError, TypeError, LookupError, subprocess.SubprocessError):
+                    LOGGER.warning("HidHide configuration could not be read by the CLI")
+            self.events.put((
+                "hidhide_diagnosis",
+                (hidhide["state"], hidhide.get("app_registered"), diagnosis),
+            ))
 
     def _run_driver_setup(
         self,
@@ -3493,6 +3559,10 @@ class InputWeaveApp:
                     )
             elif kind == "hidhide_setup":
                 self.set_textvar(self.dependency_status, payload)
+            elif kind == "hidhide_diagnosis":
+                self.show_hidhide_diagnosis(*payload)
+                if self._closing:
+                    return
             elif kind == "driver_setup_status":
                 source, driver = payload
                 self.set_textvar(self.status, "", template=source, driver=driver)
