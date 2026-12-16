@@ -13,6 +13,7 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
@@ -45,7 +46,7 @@ from inputweave.hidhide import (
     find_cli as find_hidhide_cli,
 )
 from inputweave.hidhide import (
-    launch_installer as launch_hidhide_installer,
+    install_missing as install_missing_hidhide,
 )
 from inputweave.hidhide import (
     service_state as hidhide_service_state,
@@ -83,6 +84,9 @@ from inputweave.profile_store import (
     write_profile_store,
 )
 
+from inputweave.updater import Release, check_for_update, download_setup, launch_setup
+from inputweave.windows_setup import run_elevated_setup
+
 LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
 ROAMING_APP_DATA = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
 APP_DATA_NAME = "InputWeave"
@@ -98,6 +102,7 @@ DRIVER_INSTALLER_SHA256 = (
     "89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A"
 )
 DRIVER_RELEASE_URL = "https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0"
+HIDHIDE_GUIDE_URL = "https://docs.nefarius.at/projects/HidHide/Simple-Setup-Guide/"
 HIDHIDE_INSTALLER = RESOURCE_ROOT / "resources" / HIDHIDE_INSTALLER_NAME
 SC_EXECUTABLE = (
     Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "sc.exe"
@@ -182,41 +187,6 @@ def dependency_report() -> dict[str, dict[str, object]]:
 
 def _verified_hidhide_installer() -> bool:
     return verify_hidhide_installer(HIDHIDE_INSTALLER)
-
-
-def launch_driver_installer() -> tuple[bool, str]:
-    state = _service_state("ViGEmBus")
-    if state in ("running", "installed"):
-        return (
-            False,
-            "ViGEmBus ist bereits installiert. InputWeave ändert oder ersetzt den vorhandenen Treiber nicht.",
-        )
-    if state != "missing":
-        return (
-            False,
-            "Der Treiberstatus ist nicht eindeutig. Zur Sicherheit wird keine Installation gestartet.",
-        )
-    if not _verified_driver_installer():
-        return (
-            False,
-            "Der gebündelte Installer fehlt oder seine Prüfsumme stimmt nicht.",
-        )
-    if os.name != "nt" or not hasattr(ctypes, "windll"):
-        return False, "Die Treiberinstallation ist nur unter Windows möglich."
-    result = ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", str(DRIVER_INSTALLER), None, str(DRIVER_INSTALLER.parent), 1
-    )
-    if result <= 32:
-        if result == 5:
-            return False, "Windows hat die UAC-Anfrage abgelehnt oder abgebrochen."
-        return (
-            False,
-            f"Windows konnte den Treiberinstaller nicht starten (Fehler {result}).",
-        )
-    return (
-        True,
-        "Windows hat den signierten Nefarius-Installer mit Administratorbestätigung geöffnet. Nach Abschluss bitte den Treiberstatus erneut prüfen.",
-    )
 
 
 def load_profile_store() -> dict:
@@ -449,6 +419,7 @@ class InputWeaveApp:
         self.events: queue.Queue = queue.Queue()
         self.commands: queue.Queue = queue.Queue()
         self.shutdown = threading.Event()
+        self.dependency_check_running = False
         self.devices: list[dict[str, object]] = []
         self.running = False
         self.running_output_mode: str | None = None
@@ -580,6 +551,19 @@ class InputWeaveApp:
         )
         self.language_box.pack(side="right", padx=(10, 0), ipady=2)
         self.language_box.bind("<<ComboboxSelected>>", self.on_language_selected)
+        maintenance = ttk.Frame(container)
+        maintenance.pack(fill="x", pady=(0, 8))
+        self.update_button = ttk.Button(
+            maintenance, text="Aktualisieren", command=self.check_update
+        )
+        self.update_button.pack(side="right")
+        self.repair_button = ttk.Button(
+            maintenance, text="Reparieren", command=self.repair
+        )
+        self.repair_button.pack(side="right", padx=(0, 8))
+        ttk.Button(
+            maintenance, text="HidHide-Hilfe", command=self.show_hidhide_help
+        ).pack(side="right", padx=(0, 8))
 
         profile_card = ttk.Frame(container, style="Card.TFrame", padding=14)
         profile_card.pack(fill="x", pady=(0, 8))
@@ -797,6 +781,79 @@ class InputWeaveApp:
         self.root.after(100, self.process_events)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh_dependency_status(auto_setup_missing_dependencies=True)
+
+    def repair(self) -> None:
+        self.refresh_dependency_status(auto_setup_missing_dependencies=True)
+
+    def show_hidhide_help(self) -> None:
+        if messagebox.askyesno(
+            self.t("HidHide-Hilfe"),
+            self.t(
+                "Stoppe die virtuelle Ausgabe und öffne den HidHide Configuration Client. "
+                "Ist der Bluetooth-Controller nicht sichtbar, deaktiviere „Gaming devices only“. "
+                "Identifiziere ihn durch Trennen und erneutes Verbinden. Wähle nur das physische "
+                "Gerät, aktiviere „Enable device hiding“ und verbinde den Controller erneut. "
+                "Offizielle Anleitung öffnen?"
+            ),
+            parent=self.root,
+        ):
+            webbrowser.open(HIDHIDE_GUIDE_URL)
+
+    def check_update(self) -> None:
+        if not getattr(sys, "frozen", False):
+            webbrowser.open("https://github.com/ichbinbaumstamm-ops/InputWeave/releases")
+            return
+        self.update_button.configure(state="disabled")
+        threading.Thread(target=self.update_worker, name="UpdateCheck", daemon=True).start()
+
+    def update_worker(self, release: Release | None = None) -> None:
+        try:
+            if release is None:
+                self.events.put(("update_available", check_for_update()))
+            else:
+                directory = LOCAL_APP_DATA / APP_DATA_NAME / "updates"
+                self.events.put(("update_ready", download_setup(release, directory)))
+        except (OSError, ValueError, TypeError, LookupError):
+            LOGGER.exception("InputWeave update check or download failed")
+            self.events.put(("update_error", None))
+
+    def handle_update(self, kind: str, payload: Release | Path | None) -> None:
+        title = self.t("Aktualisieren")
+        if kind == "update_available" and isinstance(payload, Release):
+            if messagebox.askyesno(
+                title,
+                self.tf(
+                    "Version {version} ist verfügbar. Herunterladen und installieren? InputWeave wird dafür geschlossen.",
+                    version=payload.version,
+                ),
+                parent=self.root,
+            ):
+                self.set_textvar(self.status, "Update wird heruntergeladen und geprüft …")
+                threading.Thread(
+                    target=self.update_worker,
+                    args=(payload,),
+                    name="UpdateDownload",
+                    daemon=True,
+                ).start()
+                return
+        elif kind == "update_available":
+            messagebox.showinfo(title, self.t("InputWeave ist aktuell."), parent=self.root)
+        elif kind == "update_ready" and isinstance(payload, Path):
+            try:
+                launch_setup(payload)
+            except OSError:
+                LOGGER.exception("Could not start the InputWeave update installer")
+                kind = "update_error"
+            else:
+                self.close()
+                return
+        if kind == "update_error":
+            self.set_textvar(self.status, "Update konnte nicht geladen oder gestartet werden. Details stehen im Log.")
+            messagebox.showerror(
+                title, self.t("Update konnte nicht geladen oder gestartet werden. Details stehen im Log."),
+                parent=self.root,
+            )
+        self.update_button.configure(state="normal")
 
     def t(self, text: str) -> str:
         return translate(text, self.language)
@@ -1043,218 +1100,112 @@ class InputWeaveApp:
         self.commands.put(("refresh", None))
 
     def refresh_dependency_status(
-        self, auto_setup_missing_dependencies: bool = False
+        self, auto_setup_missing_dependencies: bool = False, *, vigem_only: bool = False
     ) -> None:
+        if self.dependency_check_running:
+            return
+        self.dependency_check_running = True
+        self.repair_button.configure(state="disabled")
+        self.driver_install_button.configure(state="disabled")
         self.set_textvar(self.dependency_status, "Abhängigkeiten werden geprüft …")
-        threading.Thread(
-            target=self._dependency_check,
-            args=(auto_setup_missing_dependencies,),
-            name="DependencyCheck",
-            daemon=True,
-        ).start()
 
-    def _dependency_check(self, auto_setup_missing_dependencies: bool = False) -> None:
+        def check() -> None:
+            try:
+                if auto_setup_missing_dependencies:
+                    if not vigem_only and hidhide_service_state() == "missing":
+                        self._run_driver_setup(
+                            "HidHide",
+                            hidhide_service_state,
+                            lambda started: install_missing_hidhide(
+                                HIDHIDE_INSTALLER, self.shutdown, started
+                            ),
+                        )
+                    if not self.shutdown.is_set() and _service_state("ViGEmBus") == "missing":
+                        self._run_driver_setup(
+                            "ViGEmBus",
+                            lambda: _service_state("ViGEmBus"),
+                            self._install_missing_vigem,
+                        )
+                if not self.shutdown.is_set():
+                    self._report_dependencies()
+            except Exception:
+                LOGGER.exception("Dependency check failed")
+                self.events.put(("hidhide_setup", "Abhängigkeiten konnten nicht geprüft werden. Details stehen im Log."))
+            finally:
+                self.events.put(("dependency_check_done", None))
+
+        threading.Thread(target=check, name="DependencyCheck", daemon=True).start()
+
+    def _report_dependencies(self) -> None:
         report = dependency_report()
         hidhide = report["HidHide"]
-        if hidhide["state"] in ("running", "installed") and hidhide["cli_available"]:
-            startup_result = self.hidhide_registration_result
-            if startup_result is not None and startup_result[0]:
-                registered, registration_state = startup_result
-            else:
-                registered, registration_state = configure_current_application()
-            hidhide["app_registered"] = (
-                registered if registration_state != "source_run" else None
-            )
-            hidhide["registration_state"] = registration_state
-            if not registered:
-                LOGGER.warning(
-                    "HidHide could not allow-list this application (%s)",
-                    registration_state,
+        if hidhide["state"] in ("running", "installed"):
+            if hidhide["cli_available"]:
+                startup_result = self.hidhide_registration_result
+                if startup_result is not None and startup_result[0]:
+                    registered, registration_state = startup_result
+                else:
+                    registered, registration_state = configure_current_application()
+                hidhide["app_registered"] = (
+                    registered if registration_state != "source_run" else None
                 )
-        elif hidhide["state"] in ("running", "installed"):
-            hidhide["app_registered"] = False
-            hidhide["registration_state"] = "cli_missing"
+                hidhide["registration_state"] = registration_state
+                if not registered:
+                    LOGGER.warning("HidHide could not allow-list InputWeave (%s)", registration_state)
+            else:
+                hidhide["app_registered"] = False
+                hidhide["registration_state"] = "cli_missing"
+        self.hidhide_registration_result = None
         self.events.put(("dependencies", report))
 
-        if not auto_setup_missing_dependencies:
+    def _run_driver_setup(
+        self,
+        name: str,
+        service_state: Callable[[], str],
+        install: Callable[[Callable[[], None]], str],
+    ) -> None:
+        def started() -> None:
+            self.events.put(
+                ("driver_setup_status", (
+                    "{driver}-Setup läuft. Bitte schließe die Installation im Setup-Fenster ab.",
+                    name,
+                ))
+            )
+
+        try:
+            result = install(started)
+        except OSError:
+            LOGGER.exception("Could not run %s setup", name)
+            result = "launch_failed"
+        if result == "interrupted":
             return
-        if hidhide["state"] == "missing":
-            if not report["HidHide-Installer"]["verified"]:
-                self.events.put(
-                    (
-                        "hidhide_setup",
-                        "HidHide-Installerprüfung fehlgeschlagen. Die Installation wurde nicht gestartet.",
-                    )
-                )
-                self._install_missing_vigem()
-                return
+        state = service_state()
+        LOGGER.info("%s setup result=%s, service=%s", name, result, state)
+        if state == "installed":
+            source = "{driver} ist installiert. Starte Windows neu, falls der Treiber noch nicht verfügbar ist."
+        elif state == "running":
+            source = "{driver} ist einsatzbereit."
+        elif result == "installer_verification_failed":
+            source = "Prüfsumme des {driver}-Installers ungültig. Lade das InputWeave-Setup erneut herunter."
+        elif result == "unsupported_architecture":
+            source = "Der enthaltene {driver}-Installer benötigt Windows auf Intel/AMD x64."
+        elif result == "cancelled":
+            source = "{driver}-Installation abgebrochen. Mit „Reparieren“ kannst du es erneut versuchen."
+        else:
+            source = "{driver} konnte nicht eingerichtet werden. Details stehen im Log."
+        self.events.put(("driver_setup_status", (source, name)))
 
-            started, launch_state = launch_hidhide_installer(HIDHIDE_INSTALLER)
-            if not started:
-                self.events.put(
-                    (
-                        "hidhide_setup",
-                        {
-                            "already_installed": "HidHide ist bereits installiert.",
-                            "installer_cancelled": "HidHide-Installation abgebrochen. Ohne HidHide bleibt die App nutzbar, Geräte können in Spielen aber doppelt erscheinen.",
-                            "installer_verification_failed": "HidHide-Installerprüfung fehlgeschlagen. Die Installation wurde nicht gestartet.",
-                            "service_state_unknown": "HidHide-Status ist unklar. Zur Sicherheit wurde nichts installiert.",
-                            "installer_launch_failed": "Windows konnte den HidHide-Installer nicht starten.",
-                            "windows_required": "HidHide kann nur unter Windows installiert werden.",
-                            "unsupported_architecture": "Die gebündelte HidHide-Version unterstützt Windows x64 (Intel/AMD), nicht ARM oder 32-Bit-Windows.",
-                        }.get(launch_state, "HidHide konnte nicht gestartet werden."),
-                    )
-                )
-                if launch_state == "installer_cancelled":
-                    return
-            else:
-                self.events.put(
-                    (
-                        "hidhide_setup",
-                        "HidHide-Installer gestartet. Bitte die Einrichtung abschließen; InputWeave wird danach automatisch freigegeben.",
-                    )
-                )
-                for _ in range(90):
-                    if self.shutdown.wait(2):
-                        return
-                    current_state = hidhide_service_state()
-                    cli = (
-                        find_hidhide_cli()
-                        if current_state in ("running", "installed")
-                        else None
-                    )
-                    if cli is None:
-                        continue
-                    registered, registration_state = configure_current_application()
-                    if not registered:
-                        continue
-                    refreshed = dependency_report()
-                    refreshed["HidHide"]["app_registered"] = True
-                    refreshed["HidHide"]["registration_state"] = registration_state
-                    LOGGER.info(
-                        "HidHide setup completed and InputWeave was allow-listed"
-                    )
-                    self.events.put(("dependencies", refreshed))
-                    self.events.put(
-                        (
-                            "hidhide_setup",
-                            "HidHide ist installiert und InputWeave wurde freigegeben. Falls der Controller fehlt, bitte einmal abziehen und neu verbinden.",
-                        )
-                    )
-                    self._install_missing_vigem()
-                    return
-                self.events.put(
-                    (
-                        "hidhide_setup",
-                        "HidHide-Setup noch nicht abgeschlossen. Beende den Installer und drücke danach „Prüfen“.",
-                    )
-                )
-                return
-
-        self._install_missing_vigem()
-
-    def _install_missing_vigem(self) -> None:
-        """Install the bundled virtual-controller driver on first launch if absent."""
-        state = _service_state("ViGEmBus")
-        if state != "missing":
-            return
+    def _install_missing_vigem(self, started: Callable[[], None]) -> str:
+        # Recheck the service at the point of launching, after another installer
+        # may already have set it up.
+        if _service_state("ViGEmBus") != "missing":
+            return "service_no_longer_missing"
         if not _verified_driver_installer():
-            self.events.put(
-                (
-                    "hidhide_setup",
-                    "Der gebündelte ViGEmBus-Installer fehlt oder ist beschädigt. Virtuelle Ausgaben sind nicht verfügbar.",
-                )
-            )
-            return
-
-        started, _detail = launch_driver_installer()
-        if not started:
-            self.events.put(
-                (
-                    "hidhide_setup",
-                    "ViGEmBus-Installation wurde nicht gestartet. Der Treiber kann unten manuell installiert werden.",
-                )
-            )
-            return
-        self.events.put(
-            (
-                "hidhide_setup",
-                "ViGEmBus-Installer gestartet. Bitte die Einrichtung abschließen; Windows fragt nach Administratorrechten.",
-            )
-        )
-        for _ in range(60):
-            if self.shutdown.wait(2):
-                return
-            if _service_state("ViGEmBus") in ("running", "installed"):
-                self.events.put(("dependencies", dependency_report()))
-                self.events.put(
-                    (
-                        "hidhide_setup",
-                        "ViGEmBus ist installiert. Falls Windows einen Neustart verlangt, bitte danach neu starten.",
-                    )
-                )
-                return
-        self.events.put(
-            (
-                "hidhide_setup",
-                "ViGEmBus-Setup noch nicht abgeschlossen. Beende den Installer und drücke danach „Prüfen“.",
-            )
-        )
+            return "installer_verification_failed"
+        return run_elevated_setup(DRIVER_INSTALLER, self.shutdown, started)
 
     def install_driver(self) -> None:
-        report = self.latest_dependency_report or {}
-        driver = report.get("ViGEmBus-Treiber", {})
-        installer = report.get("Treiberinstaller", {})
-        state = driver.get("state")
-        if state in ("running", "installed"):
-            messagebox.showinfo(
-                self.t("ViGEmBus ist bereits installiert"),
-                self.t(
-                    "Der vorhandene Treiber bleibt unverändert. InputWeave installiert keine zweite Version."
-                ),
-                parent=self.root,
-            )
-            return
-        if state != "missing":
-            messagebox.showwarning(
-                self.t("Treiberstatus unklar"),
-                self.t(
-                    "Windows meldet keinen eindeutig fehlenden Treiber. Zur Sicherheit wird keine Installation gestartet."
-                ),
-                parent=self.root,
-            )
-            return
-        if not installer.get("verified", False):
-            messagebox.showerror(
-                self.t("Installerprüfung fehlgeschlagen"),
-                self.t(
-                    "Der mitgelieferte Treiberinstaller fehlt oder stimmt nicht mit der geprüften SHA-256-Prüfsumme überein."
-                ),
-                parent=self.root,
-            )
-            return
-        if not messagebox.askyesno(
-            self.t("ViGEmBus installieren"),
-            self.t(
-                "ViGEmBus fehlt. InputWeave startet den signierten Nefarius-Installer Version 1.22.0. "
-                "Windows zeigt dafür eine Administratorbestätigung (UAC). Die Installation beginnt nur, wenn du bestätigst."
-            ),
-            parent=self.root,
-        ):
-            return
-        started, detail = launch_driver_installer()
-        self.set_textvar(self.status, detail)
-        if started:
-            messagebox.showinfo(
-                self.t("Treiberinstaller gestartet"), self.t(detail), parent=self.root
-            )
-            self.root.after(5000, self.refresh_dependency_status)
-        else:
-            messagebox.showerror(
-                self.t("Treiberinstallation nicht gestartet"),
-                self.t(detail),
-                parent=self.root,
-            )
+        self.refresh_dependency_status(auto_setup_missing_dependencies=True, vigem_only=True)
 
     def open_driver_source(self) -> None:
         webbrowser.open(DRIVER_RELEASE_URL)
@@ -3542,6 +3493,16 @@ class InputWeaveApp:
                     )
             elif kind == "hidhide_setup":
                 self.set_textvar(self.dependency_status, payload)
+            elif kind == "driver_setup_status":
+                source, driver = payload
+                self.set_textvar(self.status, "", template=source, driver=driver)
+            elif kind == "dependency_check_done":
+                self.dependency_check_running = False
+                self.repair_button.configure(state="normal")
+            elif kind in ("update_available", "update_ready", "update_error"):
+                self.handle_update(kind, payload)
+                if self._closing:
+                    return
 
         if self.root.winfo_exists():
             self.root.after(100, self.process_events)

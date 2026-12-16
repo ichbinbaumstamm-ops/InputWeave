@@ -1,14 +1,15 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*\.exe$')]
-    [string]$OutputFileName = 'InputWeave-Test.exe'
+    [string]$OutputFileName = 'InputWeave-Test.exe',
+    [switch]$StageOnly
 )
 
 $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $RepositoryOutputDirectory = (Split-Path -Parent $ProjectRoot)
-if ($OutputFileName -ceq 'InputWeave-Test.exe') {
+if ($OutputFileName -ceq 'InputWeave-Test.exe' -and -not $StageOnly) {
     $OutputDirectory = [Environment]::GetFolderPath('DesktopDirectory')
     if ([string]::IsNullOrWhiteSpace($OutputDirectory) -or -not (Test-Path -LiteralPath $OutputDirectory)) {
         throw 'Could not resolve the current Windows Desktop folder for the local test build.'
@@ -26,7 +27,7 @@ $Resources = Join-Path $ProjectRoot 'resources'
 if ((Split-Path -Parent $OutputExe) -ne [System.IO.Path]::GetFullPath($OutputDirectory)) {
     throw "Unexpected output path: $OutputExe"
 }
-if ((Test-Path -LiteralPath $OutputExe) -and $OutputFileName -cne 'InputWeave-Test.exe') {
+if (-not $StageOnly -and (Test-Path -LiteralPath $OutputExe) -and $OutputFileName -cne 'InputWeave-Test.exe') {
     throw "Output already exists. Move or rename it before rebuilding: $OutputExe"
 }
 if (-not (Test-Path -LiteralPath (Join-Path $Resources 'ViGEmBus_1.22.0_x64_x86_arm64.exe'))) {
@@ -144,6 +145,7 @@ New-Item -ItemType Directory -Path $BuildRoot | Out-Null
     --add-data "$(Join-Path $PygameDirectory 'sdl2-compat-LICENSE.txt');resources" `
     --add-data "$(Join-Path $Resources 'inputweave.ico');resources" `
     --add-data "$(Join-Path $Resources 'inputweave-logo.png');resources" `
+    --add-data "$(Join-Path $ProjectRoot 'pyproject.toml');resources" `
     --collect-submodules vgamepad.win `
     --add-binary "$ViGEmClientDll;$ViGEmClientDirectory" `
     --exclude-module vgamepad.lin `
@@ -154,6 +156,7 @@ if ($LASTEXITCODE -ne 0) { throw 'PyInstaller did not finish successfully.' }
 $StagedExe = Join-Path $StageRoot 'InputWeave.exe'
 & $VenvPython (Join-Path $ProjectRoot 'scripts\verify-portable.py') $StagedExe $ViGEmClientDll $Resources $PygameDirectory
 if ($LASTEXITCODE -ne 0) { throw 'The portable executable failed its dependency check.' }
+if ($StageOnly) { return }
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $ReplacementFile = "$OutputExe.new"

@@ -9,6 +9,10 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
+from typing import Callable
+
+from inputweave.windows_setup import run_elevated_setup
 
 LOGGER = logging.getLogger("InputWeave")
 
@@ -86,50 +90,25 @@ def verify_installer(installer: Path) -> bool:
         return False
 
 
-def launch_installer(installer: Path) -> tuple[bool, str]:
-    """Launch the official setup through Windows UAC when HidHide is absent."""
+def install_missing(
+    installer: Path, shutdown: Event, on_start: Callable[[], None]
+) -> str:
+    """Run the official setup through Windows UAC when HidHide is absent."""
     current_state = service_state()
     if current_state in ("running", "installed"):
-        return False, "already_installed"
+        return "already_installed"
     if current_state != "missing":
-        return False, "service_state_unknown"
+        return "service_state_unknown"
     architecture = (
         os.environ.get("PROCESSOR_ARCHITEW6432")
         or os.environ.get("PROCESSOR_ARCHITECTURE")
         or platform.machine()
     ).casefold()
     if architecture not in {"amd64", "x86_64", "x64"}:
-        return False, "unsupported_architecture"
+        return "unsupported_architecture"
     if not verify_installer(installer):
-        return False, "installer_verification_failed"
-    if os.name != "nt":
-        return False, "windows_required"
-
-    try:
-        import ctypes
-
-        result = ctypes.windll.shell32.ShellExecuteW(
-            None,
-            "runas",
-            str(installer),
-            None,
-            str(installer.parent),
-            1,
-        )
-    except (AttributeError, OSError):
-        LOGGER.exception("Could not start the HidHide installer")
-        return False, "installer_launch_failed"
-
-    if result <= 32:
-        LOGGER.warning(
-            "Windows did not start the HidHide installer (ShellExecute=%s)", result
-        )
-        return (
-            False,
-            "installer_cancelled" if result == 5 else "installer_launch_failed",
-        )
-    LOGGER.info("Started signed HidHide %s installer through UAC", HIDHIDE_VERSION)
-    return True, "installer_started"
+        return "installer_verification_failed"
+    return run_elevated_setup(installer, shutdown, on_start)
 
 
 def register_application(

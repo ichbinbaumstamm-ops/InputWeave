@@ -3,12 +3,34 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from inputweave import hidhide
 
 
 class HidHideIntegrationTests(unittest.TestCase):
+    def test_driver_setup_leaves_installed_or_unknown_services_alone(self):
+        for state in ("installed", "running", "unknown"):
+            with self.subTest(state=state):
+                with (
+                    patch.object(hidhide, "service_state", return_value=state),
+                    patch.object(hidhide, "run_elevated_setup") as run,
+                ):
+                    hidhide.install_missing(Path("setup.exe"), Event(), lambda: None)
+                run.assert_not_called()
+
+    def test_driver_setup_rejects_an_invalid_bundled_installer(self):
+        with (
+            patch.object(hidhide, "service_state", return_value="missing"),
+            patch.dict("os.environ", {"PROCESSOR_ARCHITEW6432": "AMD64"}),
+            patch.object(hidhide, "verify_installer", return_value=False),
+            patch.object(hidhide, "run_elevated_setup") as run,
+        ):
+            result = hidhide.install_missing(Path("setup.exe"), Event(), lambda: None)
+        self.assertEqual(result, "installer_verification_failed")
+        run.assert_not_called()
+
     def test_finds_current_cli_install_layout(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

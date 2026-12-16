@@ -44,9 +44,9 @@ jobs:
           $env:PYTHONPATH = 'src'
           python -m unittest discover -s tests -v
 
-      - name: Build portable executable
+      - name: Build Windows setup
         shell: pwsh
-        run: ./build-portable.ps1 -OutputFileName 'InputWeave-${{ github.ref_name }}.exe'
+        run: ./build-setup.ps1
 
       - name: Create GitHub release
         env:
@@ -55,7 +55,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
-          $exe = Join-Path (Split-Path -Parent $PWD) "InputWeave-$env:TAG.exe"
+          $exe = Join-Path $PWD "build/InputWeave-Setup-$env:TAG.exe"
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
             throw "Release executable was not created: $exe"
           }

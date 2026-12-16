@@ -16,6 +16,7 @@ def main() -> None:
     expected = {
         "vgamepad/win/vigem/client/x64/ViGEmClient.dll": args.vigem_client,
         "resources/HidHide_1.5.230_x64.exe": args.resources / "HidHide_1.5.230_x64.exe",
+        "resources/pyproject.toml": args.resources.parent / "pyproject.toml",
         "resources/ViGEmBus_1.22.0_x64_x86_arm64.exe": (
             args.resources / "ViGEmBus_1.22.0_x64_x86_arm64.exe"
         ),
@@ -29,7 +30,7 @@ def main() -> None:
             parser.exit(1, f"Executable contains the wrong file at {member}\n")
 
     print(
-        "Verified packaged SDL libraries, ViGEm client DLL, and both driver installers."
+        "Verified packaged SDL libraries, ViGEm client DLL, driver installers, and version metadata."
     )
 
 
