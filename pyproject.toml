@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inputweave"
-version = "1.0.2"
+version = "1.0.3"
 description = "Configurable USB and Bluetooth gamepad mapping and virtual controller bridge for Windows"
 readme = "README.md"
 requires-python = ">=3.11"

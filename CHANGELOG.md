@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Include the ViGEm client DLL in the portable build and verify it at the path used by both virtual output modes.
+- Document how to identify a Steam Controller (2026) in HidHide when Windows lists it under a generic HID name.
+
 ## 1.0.2
 
 - Start with a neutral Default preset on fresh installs.

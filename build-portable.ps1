@@ -82,6 +82,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not install the build dependency.' }
 
 & (Join-Path $ProjectRoot 'scripts\prepare-sdl.ps1') -Python $VenvPython
 $PygameDirectory = Join-Path $ProjectRoot '.venv\Lib\site-packages\pygame'
+$ViGEmClientDirectory = 'vgamepad\win\vigem\client\x64'
+$ViGEmClientDll = Join-Path $ProjectRoot ".venv\Lib\site-packages\$ViGEmClientDirectory\ViGEmClient.dll"
+$ViGEmClientSha256 = '2BF0CB1D809039573C922737D298A1653D4DBC61408060FF45A9BCFDE82E97D2'
+if (-not (Test-Path -LiteralPath $ViGEmClientDll -PathType Leaf)) {
+    # Some vgamepad builds do not ship the client DLL as wheel package data.
+    # Use the client from the same upstream revision as requirements.txt.
+    $PinnedClientUrl = 'https://raw.githubusercontent.com/yannbouteiller/vgamepad/3f910aa8bbde49a576683db74ad5e4a0879f8a80/vgamepad/win/vigem/client/x64/ViGEmClient.dll'
+    $ClientDownload = Join-Path $ProjectRoot '.venv\ViGEmClient.download'
+    Invoke-WebRequest -Uri $PinnedClientUrl -OutFile $ClientDownload
+    if ((Get-FileHash -LiteralPath $ClientDownload -Algorithm SHA256).Hash -ne $ViGEmClientSha256) {
+        throw 'Downloaded ViGEmClient.dll does not match the pinned upstream binary.'
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $ViGEmClientDll) -Force | Out-Null
+    Move-Item -LiteralPath $ClientDownload -Destination $ViGEmClientDll
+}
+if ((Get-FileHash -LiteralPath $ViGEmClientDll -Algorithm SHA256).Hash -ne $ViGEmClientSha256) {
+    throw 'The available ViGEmClient.dll does not match the pinned upstream binary.'
+}
 
 # Never replace the local test EXE with source that fails its non-UI regression
 # suite.  This covers profile persistence and mapping-dialog construction guards.
@@ -127,16 +145,20 @@ New-Item -ItemType Directory -Path $BuildRoot | Out-Null
     --add-data "$(Join-Path $Resources 'inputweave.ico');resources" `
     --add-data "$(Join-Path $Resources 'inputweave-logo.png');resources" `
     --collect-submodules vgamepad.win `
-    --collect-binaries vgamepad.win `
+    --add-binary "$ViGEmClientDll;$ViGEmClientDirectory" `
     --exclude-module vgamepad.lin `
     --hidden-import pygame._sdl2.controller `
     (Join-Path $ProjectRoot 'src\inputweave\main.py')
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller did not finish successfully.' }
 
+$StagedExe = Join-Path $StageRoot 'InputWeave.exe'
+& $VenvPython (Join-Path $ProjectRoot 'scripts\verify-portable.py') $StagedExe $ViGEmClientDll $Resources $PygameDirectory
+if ($LASTEXITCODE -ne 0) { throw 'The portable executable failed its dependency check.' }
+
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $ReplacementFile = "$OutputExe.new"
 try {
-    Copy-Item -LiteralPath (Join-Path $StageRoot 'InputWeave.exe') -Destination $ReplacementFile -Force
+    Copy-Item -LiteralPath $StagedExe -Destination $ReplacementFile -Force
     if (Test-Path -LiteralPath $OutputExe) {
         # Replace only the single local test build, and only after PyInstaller
         # completed. If Windows has the running EXE locked, the old build stays.
